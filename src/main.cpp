@@ -12,7 +12,6 @@
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <Wire.h>
 #include <driver/gpio.h>
-#include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
 
 static RTC_DATA_ATTR uint32_t rtc_trip_magic = 0;
@@ -131,13 +130,13 @@ void setup()
   Wire.begin();
   Wire.setClock(100000); // Slower clock for better noise immunity in engine bay
   Wire.setTimeOut(20);   // Abort I2C transaction if it takes > 20ms
-  bool adcReady = adc.begin();
-  if (adcReady)
+  if (!adc.begin())
   {
-    adc.setGain(GAIN_ONE); // 1x gain for ±4.096V range, adjust if your input
-                           // exceeds this
-    adc.setDataRate(RATE_ADS1115_860SPS);
+    Serial.println("[ADC] ADS1115 init failed at boot - regulatorTask will retry recovery");
   }
+  adc.setGain(GAIN_ONE); // 1x gain for ±4.096V range, adjust if your input
+                         // exceeds this
+  adc.setDataRate(RATE_ADS1115_250SPS);
   setupBLESecurity(); // Initialize BLE scanner to detect phone (auto-shuts down upon detection)
   tv.begin();
   tv.copyAfterSwap = true;
@@ -176,18 +175,15 @@ void setup()
   startCanRxTask();       // Install TWAI & drain CAN RX on Core 0 (zero video V-Sync lag)
 
   // Configure FreeRTOS task for regulator loop instead of hardware timer
-  if (adcReady)
-  {
-    xTaskCreatePinnedToCore(
-        regulatorTask,   // Task function
-        "RegulatorTask", // Name of task
-        3072,            // Stack size of task
-        nullptr,         // Parameter of the task
-        configMAX_PRIORITIES -
-            2,                // Priority: high but not max, to avoid starving idle task
-        &regulatorTaskHandle, // Task handle
-        0);                   // Pin to Core 0 (Isolate from UI on Core 1)
-  }
+  xTaskCreatePinnedToCore(
+      regulatorTask,   // Task function
+      "RegulatorTask", // Name of task
+      8192,            // Stack size of task
+      nullptr,         // Parameter of the task
+      configMAX_PRIORITIES -
+          2,                // Priority: high but not max, to avoid starving idle task
+      &regulatorTaskHandle, // Task handle
+      0);                   // Pin to Core 0 (Isolate from UI on Core 1)
 }
 
 // ===================== main loop ======================//
@@ -227,17 +223,6 @@ void loop()
       tv.fillRect(5, 70, 6 * 12, 8, 0x00);
       abnormalResetLabel = nullptr;
     }
-  }
-
-  // Heap health log (Serial): a steadily falling "min" points to a leak
-  static unsigned long lastHeapLogMs = 0;
-  if (now - lastHeapLogMs >= 30000)
-  {
-    lastHeapLogMs = now;
-    Serial.printf("[HEAP] up=%lus free=%u min=%u largest=%u\n", now / 1000UL,
-                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   }
 
   // Clear reset message after 5 seconds
@@ -296,7 +281,7 @@ void loop()
   {
     int16_t filtered;
     int delta = abs((int)raw - (int)lastValue);
-    if (delta <= 2000)
+    if (delta <= 5000)
     { // sample accepted
       filtered = raw;
       goodSamples++;

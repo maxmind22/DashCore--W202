@@ -60,22 +60,121 @@ void stopRegulatorTask() {
   digitalWrite(field_relay_pin, LOW);
 }
 
-static int16_t readADC_Timeout(uint8_t channel, uint32_t timeout_ms = 25) {
-  if (channel > 3) return -1;
-  adc.startADCReading(MUX_BY_CHANNEL[channel], /*continuous=*/false);
+static bool adsWriteRegister(uint8_t reg, uint16_t value) {
+  Wire.beginTransmission(ADS1X15_ADDRESS);
+  Wire.write(reg);
+  Wire.write((uint8_t)(value >> 8));
+  Wire.write((uint8_t)(value & 0xFF));
+  return (Wire.endTransmission(true) == 0);
+}
+
+static bool adsReadRegister(uint8_t reg, uint16_t &out_val) {
+  Wire.beginTransmission(ADS1X15_ADDRESS);
+  Wire.write(reg);
+  if (Wire.endTransmission(true) != 0) {
+    return false;
+  }
+  if (Wire.requestFrom((uint8_t)ADS1X15_ADDRESS, (uint8_t)2, (uint8_t)true) != 2) {
+    return false;
+  }
+  uint8_t hi = Wire.read();
+  uint8_t lo = Wire.read();
+  out_val = ((uint16_t)hi << 8) | (uint16_t)lo;
+  return true;
+}
+
+static bool readADC_Timeout(uint8_t channel, uint16_t dataRate, int16_t &out_raw,
+                            uint32_t timeout_ms = 25, uint8_t *out_err = nullptr) {
+  if (out_err) *out_err = ADC_ERR_NONE;
+  if (channel > 3) {
+    if (out_err) *out_err = ADC_ERR_I2C_WR;
+    return false;
+  }
+  uint16_t config = ADS1X15_REG_CONFIG_OS_SINGLE |
+                    MUX_BY_CHANNEL[channel] |
+                    GAIN_ONE |
+                    ADS1X15_REG_CONFIG_MODE_SINGLE |
+                    dataRate |
+                    ADS1X15_REG_CONFIG_CQUE_NONE;
+
+  bool written = false;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (adsWriteRegister(ADS1X15_REG_POINTER_CONFIG, config)) {
+      written = true;
+      break;
+    }
+    delayMicroseconds(100);
+  }
+  if (!written) {
+    if (out_err) *out_err = ADC_ERR_I2C_WR;
+    return false;
+  }
+
+  // Wait for conversion to finish before polling I2C: keeps bus quiet during delta-sigma
+  // integration and guarantees OS bit has cleared (1 -> 0) and completed the new MUX channel.
   uint32_t start = millis();
-  while (!adc.conversionComplete()) {
+  if (dataRate == RATE_ADS1115_860SPS) {
+    delayMicroseconds(1300); // > 1.16ms conversion + 25us wake-up
+  } else {
+    vTaskDelay(pdMS_TO_TICKS(5)); // > 4.0ms conversion at 250 SPS
+  }
+
+  const uint16_t expected_cfg = config & ~ADS1X15_REG_CONFIG_OS_MASK;
+  for (;;) {
+    uint16_t cfg = 0;
+    if (adsReadRegister(ADS1X15_REG_POINTER_CONFIG, cfg)) {
+      // Verify MUX/PGA/MODE/DR match the requested conversion (prevents cross-channel reads)
+      if ((cfg & ~ADS1X15_REG_CONFIG_OS_MASK) != expected_cfg) {
+        if (out_err) *out_err = ADC_ERR_CFG_MUX;
+        return false;
+      }
+      if ((cfg & ADS1X15_REG_CONFIG_OS_MASK) != 0) {
+        break;
+      }
+    }
     if (millis() - start >= timeout_ms) {
-      return -1; // Timed out waiting for conversion (I2C failure or disconnected sensor)
+      if (out_err) *out_err = ADC_ERR_TIMEOUT;
+      return false;
     }
     vTaskDelay(1);
   }
-  return adc.getLastConversionResults();
+
+  uint16_t raw_u16 = 0;
+  bool read_ok = false;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (adsReadRegister(ADS1X15_REG_POINTER_CONVERT, raw_u16)) {
+      read_ok = true;
+      break;
+    }
+    delayMicroseconds(100);
+  }
+  if (!read_ok) {
+    if (out_err) *out_err = ADC_ERR_I2C_RD;
+    return false;
+  }
+  out_raw = (int16_t)raw_u16;
+  return true;
 }
 
 void regulatorTask(void *pvParameters) {
   esp_task_wdt_add(NULL);
   int consecutive_failures = 0;
+  unsigned long sensor_fail_start_ms = 0;
+  unsigned long ov_start_ms = 0;
+  unsigned long oc_start_ms = 0;
+  uint8_t ov_samples = 0;
+  uint8_t oc_samples = 0;
+  uint8_t last_adc_v_err = ADC_ERR_NONE;
+  uint8_t last_adc_c_err = ADC_ERR_NONE;
+  uint8_t latched_trip_cause = CHARGE_DIAG_NONE;
+  uint8_t latched_trip_v_err = ADC_ERR_NONE;
+  uint8_t latched_trip_c_err = ADC_ERR_NONE;
+  uint8_t latched_trip_fails = 0;
+  float latched_trip_v = 0.0f;
+  float latched_trip_c = 0.0f;
+  uint16_t latched_trip_pwm = 0;
+  uint8_t prev_diag_cause = CHARGE_DIAG_NONE;
+  uint32_t charge_diag_seq = 0;
 
   const float voltage_alpha = VOLTAGE_EMA_ALPHA;
   const float current_sensor_offset_mv = CURRENT_SENSOR_OFFSET_MV;
@@ -139,8 +238,17 @@ void regulatorTask(void *pvParameters) {
     }
 
     // --- 1. ADC Voltage and Current Measurement ---
-    int16_t voltage_raw = readADC_Timeout(0, 25);
-    int16_t current_raw_t = readADC_Timeout(1, 25);
+    portENTER_CRITICAL(&dataMux);
+    bool fast_adc = (currentState == STATE_CRANKING || starterRelayActive);
+    portEXIT_CRITICAL(&dataMux);
+    uint16_t adc_rate = fast_adc ? RATE_ADS1115_860SPS : RATE_ADS1115_250SPS;
+
+    int16_t voltage_raw = 0;
+    int16_t current_raw_t = 0;
+    uint8_t v_err = ADC_ERR_NONE;
+    uint8_t c_err = ADC_ERR_NONE;
+    bool v_ok = readADC_Timeout(0, adc_rate, voltage_raw, 25, &v_err);
+    bool c_ok = readADC_Timeout(1, adc_rate, current_raw_t, 25, &c_err);
 
     esp_task_wdt_reset(); // Reset WDT after potentially blocking I2C reads
 
@@ -150,8 +258,11 @@ void regulatorTask(void *pvParameters) {
     float raw_c = new_c;
     bool raw_sample_valid = false;
 
-    if (voltage_raw > 0 && current_raw_t > 0) {
+    if (v_ok && c_ok && voltage_raw > 0 && current_raw_t > 0) {
       consecutive_failures = 0;
+      sensor_fail_start_ms = 0;
+      last_adc_v_err = ADC_ERR_NONE;
+      last_adc_c_err = ADC_ERR_NONE;
       // GAIN_ONE is 0.125mV per bit (0.000125V)
       // Voltage divider multiplier: 0.000125f * 4.337667187f = 0.0005422084f
       float voltage = voltage_raw * 0.0005422084f;
@@ -167,6 +278,12 @@ void regulatorTask(void *pvParameters) {
       raw_c = current_raw;
       raw_sample_valid = true;
     } else {
+      last_adc_v_err = !v_ok ? v_err : ((voltage_raw <= 0) ? ADC_ERR_NONPOS : ADC_ERR_NONE);
+      last_adc_c_err = !c_ok ? c_err : ((current_raw_t <= 0) ? ADC_ERR_NONPOS : ADC_ERR_NONE);
+      if (sensor_fail_start_ms == 0) {
+        unsigned long fail_now = millis();
+        sensor_fail_start_ms = (fail_now != 0) ? fail_now : 1;
+      }
       consecutive_failures++;
       if (consecutive_failures > 50) {
         // I2C Bus Recovery
@@ -176,22 +293,80 @@ void regulatorTask(void *pvParameters) {
         Wire.begin();
         Wire.setClock(100000);
         Wire.setTimeOut(20); // Ensure I2C transaction timeout is set in recovery
-        adc.begin();
-        adc.setGain(GAIN_ONE);
-        adc.setDataRate(RATE_ADS1115_860SPS);
-        consecutive_failures = 0;
+        consecutive_failures = REGULATOR_SENSOR_ERROR_SAMPLES + 1; // Keep sensor_error asserted until a valid read succeeds
       }
     }
 
-    bool sensor_error = (consecutive_failures > 5);
+    unsigned long prot_now = millis();
+    unsigned long prot_stamp = (prot_now != 0) ? prot_now : 1;
+    bool sensor_error = (consecutive_failures > REGULATOR_SENSOR_ERROR_SAMPLES) &&
+                        (sensor_fail_start_ms != 0) &&
+                        ((uint32_t)(prot_now - sensor_fail_start_ms) >= REGULATOR_SENSOR_ERROR_MS);
 
-    // --- 2. Emergency Protection & Relay Anti-Chatter Hysteresis ---
-    bool trip_condition = (new_v >= REGULATOR_V_EMERGENCY ||
-                           new_c > EMERGENCY_OVERCURRENT_A ||
-                           sensor_error);
+    // --- 2. Emergency Protection & Relay Anti-Chatter Hysteresis (Time-Based) ---
+    if (raw_sample_valid) {
+      if (new_v >= REGULATOR_V_EMERGENCY) {
+        if (ov_start_ms == 0) {
+          ov_start_ms = prot_stamp;
+        }
+        if (ov_samples < 255) {
+          ov_samples++;
+        }
+      } else {
+        ov_start_ms = 0;
+        ov_samples = 0;
+      }
+
+      if (new_c > EMERGENCY_OVERCURRENT_A) {
+        if (oc_start_ms == 0) {
+          oc_start_ms = prot_stamp;
+        }
+        if (oc_samples < 255) {
+          oc_samples++;
+        }
+      } else {
+        oc_start_ms = 0;
+        oc_samples = 0;
+      }
+    }
+    bool trip_ov = (ov_start_ms != 0 &&
+                    ov_samples >= REGULATOR_EMERGENCY_OV_MIN_SAMPLES &&
+                    (uint32_t)(prot_now - ov_start_ms) >= REGULATOR_EMERGENCY_OV_MS);
+    bool trip_oc = (oc_start_ms != 0 &&
+                    oc_samples >= REGULATOR_EMERGENCY_OC_MIN_SAMPLES &&
+                    (uint32_t)(prot_now - oc_start_ms) >= REGULATOR_EMERGENCY_OC_MS);
+    bool ov_oc_trip = (trip_ov || trip_oc);
+    bool trip_condition = (ov_oc_trip || sensor_error);
+    bool new_trip_edge = (trip_condition && relay_trip_time == 0);
+
+    if (new_trip_edge) {
+      if (trip_ov && trip_oc) {
+        latched_trip_cause = CHARGE_DIAG_TRIP_OVOC;
+      } else if (trip_ov) {
+        latched_trip_cause = CHARGE_DIAG_TRIP_OV;
+      } else if (trip_oc) {
+        latched_trip_cause = CHARGE_DIAG_TRIP_OC;
+      } else {
+        latched_trip_cause = CHARGE_DIAG_TRIP_ADC;
+      }
+      latched_trip_v = new_v;
+      latched_trip_c = new_c;
+      latched_trip_v_err = last_adc_v_err;
+      latched_trip_c_err = last_adc_c_err;
+      latched_trip_fails = (consecutive_failures <= 255) ? (uint8_t)consecutive_failures : 255U;
+      latched_trip_pwm = (uint16_t)constrain(active_pwm, 0.0f, 1023.0f);
+
+      Serial.printf("[REG] Field relay TRIP: %s%s%s V=%.2f I=%.1f PWM=%u Verr=%u Cerr=%u\n",
+                    trip_ov ? "OV " : "",
+                    trip_oc ? "OC " : "",
+                    sensor_error ? "ADC " : "",
+                    new_v, new_c, (unsigned)latched_trip_pwm,
+                    (unsigned)latched_trip_v_err, (unsigned)latched_trip_c_err);
+    }
 
     if (trip_condition) {
-      relay_trip_time = millis();
+      unsigned long trip_now = millis();
+      relay_trip_time = (trip_now != 0) ? trip_now : 1;
     }
 
     // Latch relay open for minimum cooldown and until voltage falls below safe limit
@@ -366,7 +541,7 @@ void regulatorTask(void *pvParameters) {
     uint32_t current_micros = micros();
     float dt = (current_micros - last_regulator_time) / 1000000.0f;
     if (last_regulator_time == 0 || dt > 0.1f || dt <= 0.0f) {
-      dt = 0.010f; // Default nominal loop time
+      dt = crank_fast_mode ? 0.005f : 0.017f; // Default nominal loop time
     }
     last_regulator_time = current_micros;
 
@@ -399,7 +574,7 @@ void regulatorTask(void *pvParameters) {
 
     bool vac_connected = isCanActiveState(in_state) &&
                          (in_last_vac != 0) &&
-                         isCanPacketFresh(reg_now, in_last_vac, FRONT_MCU_TIMEOUT_MS) &&
+                         isCanPacketFresh(reg_now, in_last_vac, FRONT_MCU_CAN_TIMEOUT_MS) &&
                          !in_map_fault;
     bool env_connected = isCanActiveState(in_state) &&
                          isCanPacketFresh(reg_now, in_last_env, FRONT_MCU_TIMEOUT_MS);
@@ -428,9 +603,16 @@ void regulatorTask(void *pvParameters) {
     bool ac_zero_charge_active = (accel_load_active && ac_enabled);
 
     // Current PI Controller (20.00A normal ceiling; 0.00A during high load with A/C ON)
+    // Smooth baseline PI up to 25A; progressive dynamic pullback & faster ramp-down above 25A.
     float active_i_limit = ac_zero_charge_active ? REGULATOR_I_LIMIT_AC_LOAD : REGULATOR_I_LIMIT;
     float err_i = active_i_limit - new_c;
-    float p_term_i = Kp_i * err_i;
+    float oc_excess = new_c - REGULATOR_OC_BOOST_THRESHOLD_A;
+    if (oc_excess < 0.0f) {
+      oc_excess = 0.0f;
+    }
+    float oc_scale = constrain(oc_excess / REGULATOR_OC_BOOST_SPAN_A, 0.0f, 1.0f);
+    float p_term_i = Kp_i * err_i - (REGULATOR_OC_KP_BOOST_MAX * oc_scale) * oc_excess;
+    float eff_Ki_i = Ki_i + (REGULATOR_OC_KI_BOOST_MAX * oc_scale);
     float target_pwm_i = p_term_i + integral_i;
 
     // Minimum Selection Arbiter: Whichever loop commands less field excitation takes control
@@ -438,47 +620,22 @@ void regulatorTask(void *pvParameters) {
     float clamped_pwm = constrain(commanded_pwm, 0.0f, 1023.0f);
 
     // --- 8. Field Soft-Start Slew Rate Limiter & Integrator Anti-Windup ---
+    float ramp_down_per_sec = REGULATOR_RAMP_DOWN_PER_SEC +
+                              (REGULATOR_RAMP_DOWN_MAX_PER_SEC - REGULATOR_RAMP_DOWN_PER_SEC) * oc_scale;
     float max_step_up = REGULATOR_RAMP_UP_PER_SEC * dt;
-    float max_step_down = REGULATOR_RAMP_DOWN_PER_SEC * dt;
+    float max_step_down = ramp_down_per_sec * dt;
 
     bool hard_reset = (!engine_charging_allowed || delay_active || sensor_error || relay_latched);
     if (hard_reset) {
       active_pwm = 0.0f;
       integral_v = 0.0f;
       integral_i = 0.0f;
-    } else if (field_cutoff_active) {
-      // Cut field excitation immediately for zero alternator drag, but freeze integrators
-      // at their pre-cutoff operating point so charging recovers without a 10s ramp delay
+    } else if (field_cutoff_active || new_v >= REGULATOR_V_EMERGENCY) {
+      // Cut field excitation immediately for zero alternator drag or transient load-dump spike,
+      // but freeze integrators at their pre-cutoff operating point so charging recovers without a 10s ramp delay
       active_pwm = 0.0f;
     } else {
       bool slew_limiting_up = (clamped_pwm > active_pwm + max_step_up);
-
-      // Bumpless Transfer & Anti-Windup Tracking (paused during cutoff and upward slew limiting):
-      if (target_pwm_v <= target_pwm_i) {
-        // Voltage loop is in control (CV Mode)
-        bool saturated = ((clamped_pwm >= 1023.0f || slew_limiting_up) && err_v > 0.0f) ||
-                         (clamped_pwm <= 0.0f && err_v < 0.0f);
-        if (isfinite(err_v) && isfinite(dt) && !saturated) {
-          integral_v += (Ki_v * err_v * dt);
-        }
-        integral_v = constrain(integral_v, 0.0f, 1023.0f);
-        // Track current integrator to active output to prevent windup while in CV mode
-        if (!slew_limiting_up || clamped_pwm < integral_i) {
-          integral_i = clamped_pwm;
-        }
-      } else {
-        // Current loop is in control (CC Mode)
-        bool saturated = ((clamped_pwm >= 1023.0f || slew_limiting_up) && err_i > 0.0f) ||
-                         (clamped_pwm <= 0.0f && err_i < 0.0f);
-        if (isfinite(err_i) && isfinite(dt) && !saturated) {
-          integral_i += (Ki_i * err_i * dt);
-        }
-        integral_i = constrain(integral_i, 0.0f, 1023.0f);
-        // Track voltage integrator to active output to allow current loop full headroom up to 20A
-        if (!slew_limiting_up || clamped_pwm < integral_v) {
-          integral_v = clamped_pwm;
-        }
-      }
 
       if (slew_limiting_up) {
         active_pwm += max_step_up;
@@ -487,6 +644,37 @@ void regulatorTask(void *pvParameters) {
       } else {
         active_pwm = clamped_pwm;
       }
+
+      // Bumpless Transfer & Anti-Windup Tracking:
+      // Lower-rail saturation checks the integrator itself (<= 0) rather than clamped_pwm <= 0,
+      // so a large negative P-term during an overcurrent spike cannot freeze integral_i high.
+      if (target_pwm_v <= target_pwm_i) {
+        // Voltage loop is in control (CV Mode)
+        bool saturated = ((clamped_pwm >= 1023.0f || slew_limiting_up) && err_v > 0.0f) ||
+                         (integral_v <= 0.0f && err_v < 0.0f);
+        if (isfinite(err_v) && isfinite(dt) && !saturated) {
+          integral_v += (Ki_v * err_v * dt);
+        }
+        integral_v = constrain(integral_v, 0.0f, 1023.0f);
+        // Track current integrator to applied PWM (and cap immediately if current crosses limit during soft-start)
+        if (!slew_limiting_up || err_i <= 0.0f) {
+          integral_i = active_pwm;
+        } else if (clamped_pwm < integral_i) {
+          integral_i = clamped_pwm;
+        }
+      } else {
+        // Current loop is in control (CC Mode)
+        bool saturated = ((clamped_pwm >= 1023.0f || slew_limiting_up) && err_i > 0.0f) ||
+                         (integral_i <= 0.0f && err_i < 0.0f);
+        if (isfinite(err_i) && isfinite(dt) && !saturated) {
+          integral_i += (eff_Ki_i * err_i * dt);
+        }
+        integral_i = constrain(integral_i, 0.0f, 1023.0f);
+        // Track voltage integrator without letting a temporary P-term dip drag CV below CC
+        if (!slew_limiting_up || active_pwm < integral_v) {
+          integral_v = (active_pwm > integral_i) ? active_pwm : integral_i;
+        }
+      }
     }
 
     int field_pwm = (int)constrain(active_pwm, 0.0f, 1023.0f);
@@ -494,7 +682,7 @@ void regulatorTask(void *pvParameters) {
 
     // --- 9. Diagnostics & Malfunction Detection ---
     unsigned long diag_now = millis();
-    uint32_t diag_dt_ms = (last_diag_time == 0) ? 10UL : (uint32_t)(diag_now - last_diag_time);
+    uint32_t diag_dt_ms = (last_diag_time == 0) ? 17UL : (uint32_t)(diag_now - last_diag_time);
     if (diag_dt_ms > 250UL) {
       diag_dt_ms = 250UL;
     }
@@ -583,20 +771,56 @@ void regulatorTask(void *pvParameters) {
     }
 
     uint8_t next_charge_state = 0;
+    uint8_t next_diag_cause = CHARGE_DIAG_NONE;
     if (severe_warning || overvoltage_latched || unresponsiveness_fault) {
       next_charge_state = 1; // Confirmed charging system malfunction warning
+      if (severe_warning && latched_trip_cause != CHARGE_DIAG_NONE) {
+        next_diag_cause = latched_trip_cause;
+      } else if (overvoltage_latched) {
+        next_diag_cause = CHARGE_DIAG_SUST_OV;
+      } else if (unresponsiveness_fault) {
+        next_diag_cause = CHARGE_DIAG_UNRESP;
+      }
     } else if (battery_low_fault) {
       next_charge_state = 2; // Confirmed battery low warning (< 12.2V while running)
+      next_diag_cause = CHARGE_DIAG_BATT_LOW;
     } else {
       next_charge_state = 0; // Normal
     }
 
-    // --- 10. Sample Auxiliary Fuel ADC (every 2s, immediately on first pass; skipped during fast crank capture) ---
+    if (!severe_warning) {
+      latched_trip_cause = CHARGE_DIAG_NONE;
+    }
+
+    bool publish_diag = false;
+    ChargeDiagInfo next_diag = {};
+    if (next_diag_cause != CHARGE_DIAG_NONE &&
+        (next_diag_cause != prev_diag_cause || new_trip_edge)) {
+      publish_diag = true;
+      next_diag.cause = next_diag_cause;
+      if (next_diag_cause <= CHARGE_DIAG_TRIP_ADC) {
+        next_diag.adc_v_err = latched_trip_v_err;
+        next_diag.adc_c_err = latched_trip_c_err;
+        next_diag.raw_fails = latched_trip_fails;
+        next_diag.voltage_v = latched_trip_v;
+        next_diag.current_a = latched_trip_c;
+        next_diag.field_pwm = latched_trip_pwm;
+      } else {
+        next_diag.voltage_v = new_v;
+        next_diag.current_a = new_c;
+        next_diag.field_pwm = (uint16_t)field_pwm;
+      }
+      next_diag.rpm = in_rpm;
+      next_diag.seq = ++charge_diag_seq;
+    }
+    prev_diag_cause = next_diag_cause;
+
+    // --- 10. Sample Auxiliary Fuel ADC (every 100ms, immediately on first pass; skipped during fast crank capture) ---
     static bool fuel_first_read_pending = true;
     int16_t new_fuel_val = -1;
     if (!crank_fast_mode && (fuel_first_read_pending || current_micros - last_fuel_time >= FUEL_ADC_INTERVAL_US)) {
-      int16_t read_f = readADC_Timeout(2, 25);
-      if (read_f >= 0) {
+      int16_t read_f = 0;
+      if (readADC_Timeout(2, RATE_ADS1115_250SPS, read_f, 25) && read_f >= 0) {
         new_fuel_val = read_f;
         fuel_first_read_pending = false;
       }
@@ -608,12 +832,15 @@ void regulatorTask(void *pvParameters) {
     voltage_filtered = new_v;
     current_A_filtered = new_c;
     charge_state = next_charge_state;
+    if (publish_diag) {
+      lastChargeDiag = next_diag;
+    }
     if (new_fuel_val >= 0) {
       ads_fuel = new_fuel_val;
     }
     portEXIT_CRITICAL(&dataMux);
 
-    vTaskDelay(pdMS_TO_TICKS(crank_fast_mode ? 1 : 5)); // Yield CPU to Core 0 scheduler
+    vTaskDelay(pdMS_TO_TICKS(crank_fast_mode ? 1 : 5)); // Yield CPU to Core 0 scheduler (~17ms loop @ 250SPS)
     last_regulator_heartbeat = millis(); // Signal Core 1 that regulator is alive
     esp_task_wdt_reset();
   }

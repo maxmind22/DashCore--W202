@@ -37,10 +37,21 @@
 #define REGULATOR_I_LIMIT 20.00f            // Maximum continuous battery charging current (A)
 #define REGULATOR_V_EMERGENCY 14.20f        // Emergency hardware cut threshold (V)
 #define REGULATOR_RELAY_COOLDOWN_MS 5000    // Latch duration to prevent relay chatter (ms)
-#define REGULATOR_RELAY_RESET_V 13.20f      // Relay re-engages only when voltage drops below this (1.0V hysteresis band)
-#define REGULATOR_RAMP_UP_PER_SEC 250.0f    // Soft-start slew rate (~4s for 0 -> 100% PWM)
-#define REGULATOR_RAMP_DOWN_PER_SEC 500.0f  // Controlled smooth ramp-down rate (prevents current plunge)
-#define FUEL_ADC_INTERVAL_US 2000000UL      // Fuel sender ADC read interval (2s)
+#define REGULATOR_RELAY_RESET_V 13.80f      // Relay re-engages below 13.80V (above LiFePO4 resting/13.60V target, 0.40V below 14.20V emergency)
+#define REGULATOR_EMERGENCY_OV_MS 90UL      // Continuous >= 14.20V duration (ms) to latch emergency field relay (ignores single-sample load-dump spikes)
+#define REGULATOR_EMERGENCY_OC_MS 250UL     // Continuous > 40.0A duration (ms) to latch emergency relay (allows dynamic pullback + rotor decay)
+#define REGULATOR_EMERGENCY_OV_MIN_SAMPLES 2 // Minimum valid ADC samples for OV trip
+#define REGULATOR_EMERGENCY_OC_MIN_SAMPLES 3 // Minimum valid ADC samples for OC trip
+#define REGULATOR_SENSOR_ERROR_SAMPLES 12   // Minimum consecutive failed ADC loops before asserting sensor_error
+#define REGULATOR_SENSOR_ERROR_MS 300UL     // Minimum continuous ADC failure duration (ms) before asserting sensor_error & opening field relay
+#define REGULATOR_RAMP_UP_PER_SEC 350.0f    // Soft-start slew rate (~2.9s for 0 -> 100% PWM)
+#define REGULATOR_RAMP_DOWN_PER_SEC 500.0f  // Smooth baseline ramp-down rate <= 25A (prevents current plunge)
+#define REGULATOR_RAMP_DOWN_MAX_PER_SEC 2200.0f // Peak dynamic downward slew rate during large overcurrent (smooth arrest, no step cut)
+#define REGULATOR_OC_BOOST_THRESHOLD_A 25.0f    // Current (A) above which dynamic overcurrent pullback & faster ramp-down engage
+#define REGULATOR_OC_BOOST_SPAN_A 15.0f         // Overshoot span above boost threshold (25A -> 40A) to reach full dynamic response
+#define REGULATOR_OC_KP_BOOST_MAX 35.0f         // Additional progressive proportional pullback above 25A (counts/A at full scale)
+#define REGULATOR_OC_KI_BOOST_MAX 28.0f         // Additional integral unwind gain above 25A (counts/(A·s) at full scale)
+#define FUEL_ADC_INTERVAL_US 100000UL       // Fuel sender ADC read interval (100ms)
 
 // --- MAP / Vacuum Sensor Feature Toggle & Atmospheric Load Model ---
 // Set to true to enable load-aware alternator cutoff, manifold vacuum HUD warnings,
@@ -66,14 +77,14 @@ inline bool isBaroValid() {
 // --- Alternator Regulator Calibration ---
 #define CURRENT_SENSOR_OFFSET_MV 2495.44f  // FS500E2T zero-current offset (calibrated from 2500.0 nominal)
 #define CURRENT_SENSOR_MV_PER_A  4.0f      // FS500E2T sensitivity (mV per Amp)
-#define VOLTAGE_EMA_ALPHA        0.80f     // Voltage exponential moving average filter coefficient
-#define CURRENT_EMA_ALPHA        0.40f     // Current EMA coefficient (faster response, ~50ms phase delay)
+#define VOLTAGE_EMA_ALPHA        0.85f     // Voltage EMA coefficient (~9ms tau @ ~17ms loop)
+#define CURRENT_EMA_ALPHA        0.60f     // Current EMA coefficient (~18.5ms tau @ ~17ms loop, fast surge response)
 
-// --- PID Gains (tuned for ~20 PWM counts per Amp plant response) ---
-#define PID_KP_VOLTAGE  900.0f   // PWM counts per Volt error
-#define PID_KI_VOLTAGE  150.0f   // PWM counts per Volt·second error
-#define PID_KP_CURRENT   12.0f   // PWM counts per Amp error
-#define PID_KI_CURRENT    3.0f   // PWM counts per Amp·second error
+// --- PID Gains (tuned for ~17ms loop / ~20 PWM counts per Amp plant response) ---
+#define PID_KP_VOLTAGE  1000.0f  // PWM counts per Volt error
+#define PID_KI_VOLTAGE  240.0f   // PWM counts per Volt·second error
+#define PID_KP_CURRENT   22.0f   // Smooth baseline PWM counts per Amp error (<= 25A)
+#define PID_KI_CURRENT   14.0f   // Smooth baseline PWM counts per Amp·second error (<= 25A)
 
 // --- Threshold Constants ---
 #define OVERSPEED_KMH 58
@@ -100,7 +111,43 @@ inline bool isCanPacketFresh(unsigned long now, unsigned long packetTime, uint32
 #define CHARGE_UNDERCHARGE_PERSIST_MS 4000 // Accumulated saturated-field undercharging before asserting malfunction
 #define CHARGE_RECOVERY_CONFIRM_MS 1000    // Continuous confirmed charging to clear latched undercharging fault
 #define CHARGE_SEVERE_HOLD_MS 1500         // Hold severe fault warning briefly past relay cooldown (catches cyclic trips)
+#define CHARGE_DIAG_HOLD_MS 45000UL        // Keep last charging fault cause visible on HUD for 45s after recovery
 #define BATTERY_LOW_DELAY_MS 10000         // Continuous < 12.2V while running before asserting battery low warning
+
+enum ChargeDiagCause : uint8_t
+{
+  CHARGE_DIAG_NONE = 0,
+  CHARGE_DIAG_TRIP_OV = 1,   // Emergency relay tripped on >= 14.20V
+  CHARGE_DIAG_TRIP_OC = 2,   // Emergency relay tripped on > 40.0A
+  CHARGE_DIAG_TRIP_OVOC = 3, // Emergency relay tripped on both OV & OC
+  CHARGE_DIAG_TRIP_ADC = 4,  // Emergency relay tripped on ADS1115 / I2C sensor_error
+  CHARGE_DIAG_SUST_OV = 5,   // Sustained >= 14.00V for 2s (overvoltage_latched, no relay trip)
+  CHARGE_DIAG_UNRESP = 6,    // Field saturated (>=900 PWM) >= 1200 RPM with <=13.2V & <=0A (open field/belt/D9)
+  CHARGE_DIAG_BATT_LOW = 7   // Battery < 12.20V continuously for 10s while running
+};
+
+enum AdcFailCode : uint8_t
+{
+  ADC_ERR_NONE = 0,
+  ADC_ERR_I2C_WR = 1,  // Failed writing CONFIG register (I2C NACK/bus error)
+  ADC_ERR_TIMEOUT = 2, // Conversion OS bit never set within 25ms (or CONFIG read NACK)
+  ADC_ERR_CFG_MUX = 3, // Readback CONFIG MUX/PGA/MODE/DR mismatch (POR/crosstalk)
+  ADC_ERR_I2C_RD = 4,  // Failed reading CONVERT register (I2C NACK)
+  ADC_ERR_NONPOS = 5   // Conversion succeeded but raw count <= 0
+};
+
+struct ChargeDiagInfo
+{
+  uint8_t cause;      // ChargeDiagCause
+  uint8_t adc_v_err;  // AdcFailCode for channel 0 (voltage)
+  uint8_t adc_c_err;  // AdcFailCode for channel 1 (current)
+  uint8_t raw_fails;  // Consecutive ADC failure count at trigger
+  float voltage_v;    // Voltage at trigger (V)
+  float current_a;    // Current at trigger (A)
+  uint16_t field_pwm; // Commanded field PWM (0..1023) at trigger
+  uint16_t rpm;       // Engine RPM at trigger
+  uint32_t seq;       // Incremented whenever a new fault snapshot is captured
+};
 #define CAN_HEALTH_SEND_INTERVAL_MS 200
 #define REGULATOR_HEARTBEAT_TIMEOUT_MS 500
 #define DISPLAY_METRICS_UPDATE_MS 250

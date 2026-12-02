@@ -16,6 +16,25 @@ static bool chg2 = false;
 static uint8_t overspeed_state = 0;
 static uint8_t boot_chime = 0;
 
+static const char *adcFailCodeStr(uint8_t code)
+{
+  switch (code)
+  {
+  case ADC_ERR_I2C_WR:
+    return "WR";
+  case ADC_ERR_TIMEOUT:
+    return "TO";
+  case ADC_ERR_CFG_MUX:
+    return "MX";
+  case ADC_ERR_I2C_RD:
+    return "RD";
+  case ADC_ERR_NONPOS:
+    return "0V";
+  default:
+    return "OK";
+  }
+}
+
 void drawStaticGauge()
 {
   tv.drawRect(FUEL_X, FUEL_Y, FUEL_WIDTH, FUEL_HEIGHT, 0xFF);
@@ -208,6 +227,7 @@ void warnings(unsigned long now)
   }
   portENTER_CRITICAL(&dataMux);
   uint8_t local_charge_state = charge_state;
+  ChargeDiagInfo chargeDiagSnap = lastChargeDiag;
   portEXIT_CRITICAL(&dataMux);
 
   if (priority == 0)
@@ -245,6 +265,103 @@ void warnings(unsigned long now)
     {
       buzzer_state = true;
     }
+  }
+
+  // -------- Charging Fault Diagnostic Readout (shows exact trip/fault cause; held 45s after recovery) --------//
+  static uint32_t lastChargeDiagSeq = 0;
+  static ChargeDiagInfo shownChargeDiag = {};
+  static unsigned long chargeDiagHoldUntilMs = 0;
+  static bool chargeDiagDrawn = false;
+  static char lastChargeDiagStr[32] = "";
+  static uint8_t lastChargeDiagColor = 0;
+
+  if (chargeDiagSnap.seq != lastChargeDiagSeq)
+  {
+    lastChargeDiagSeq = chargeDiagSnap.seq;
+    shownChargeDiag = chargeDiagSnap;
+  }
+
+  bool chargeFaultActive = (local_charge_state == 1 || local_charge_state == 2);
+  if (chargeFaultActive && shownChargeDiag.cause != CHARGE_DIAG_NONE)
+  {
+    chargeDiagHoldUntilMs = now + CHARGE_DIAG_HOLD_MS;
+  }
+
+  if (currentState == STATE_CRANKING)
+  {
+    chargeDiagHoldUntilMs = 0;
+  }
+
+  bool showChargeDiag = (currentState != STATE_CRANKING) &&
+                        (shownChargeDiag.cause != CHARGE_DIAG_NONE) &&
+                        (chargeFaultActive || ((int32_t)(now - chargeDiagHoldUntilMs) < 0));
+
+  if (showChargeDiag)
+  {
+    char bufDiag[32];
+    const char *tag = chargeFaultActive ? "CHG" : "LAST";
+    uint8_t diagColor = chargeFaultActive ? 0xFC : 0xFF; // Yellow while active, White while held post-recovery
+
+    switch (shownChargeDiag.cause)
+    {
+    case CHARGE_DIAG_TRIP_OV:
+      snprintf(bufDiag, sizeof(bufDiag), "%s:OV %4.1fV %+3.0fA P%u",
+               tag, shownChargeDiag.voltage_v, shownChargeDiag.current_a,
+               (unsigned)shownChargeDiag.field_pwm);
+      break;
+    case CHARGE_DIAG_TRIP_OC:
+      snprintf(bufDiag, sizeof(bufDiag), "%s:OC %4.1fV %+3.0fA P%u",
+               tag, shownChargeDiag.voltage_v, shownChargeDiag.current_a,
+               (unsigned)shownChargeDiag.field_pwm);
+      break;
+    case CHARGE_DIAG_TRIP_OVOC:
+      snprintf(bufDiag, sizeof(bufDiag), "%s:OVC %4.1fV %+3.0fA",
+               tag, shownChargeDiag.voltage_v, shownChargeDiag.current_a);
+      break;
+    case CHARGE_DIAG_TRIP_ADC:
+      snprintf(bufDiag, sizeof(bufDiag), "%s:ADC V%s I%s #%u",
+               tag,
+               adcFailCodeStr(shownChargeDiag.adc_v_err),
+               adcFailCodeStr(shownChargeDiag.adc_c_err),
+               (unsigned)shownChargeDiag.raw_fails);
+      break;
+    case CHARGE_DIAG_SUST_OV:
+      snprintf(bufDiag, sizeof(bufDiag), "%s:OV2 %4.1fV P%u",
+               tag, shownChargeDiag.voltage_v, (unsigned)shownChargeDiag.field_pwm);
+      break;
+    case CHARGE_DIAG_UNRESP:
+      snprintf(bufDiag, sizeof(bufDiag), "%s:OPEN %4.1fV %+3.0fA P%u",
+               tag, shownChargeDiag.voltage_v, shownChargeDiag.current_a,
+               (unsigned)shownChargeDiag.field_pwm);
+      break;
+    case CHARGE_DIAG_BATT_LOW:
+      snprintf(bufDiag, sizeof(bufDiag), "%s:LOW %4.1fV %+3.0fA P%u",
+               tag, shownChargeDiag.voltage_v, shownChargeDiag.current_a,
+               (unsigned)shownChargeDiag.field_pwm);
+      break;
+    default:
+      bufDiag[0] = '\0';
+      break;
+    }
+
+    if (bufDiag[0] != '\0' &&
+        (!chargeDiagDrawn || strcmp(bufDiag, lastChargeDiagStr) != 0 || diagColor != lastChargeDiagColor))
+    {
+      tv.fillRect(38, 90, 184, 8, 0x00);
+      tv.setCursor(38, 90);
+      tv.setTextColor(diagColor);
+      tv.setTextSize(1);
+      tv.print(bufDiag);
+      strcpy(lastChargeDiagStr, bufDiag);
+      lastChargeDiagColor = diagColor;
+      chargeDiagDrawn = true;
+    }
+  }
+  else if (chargeDiagDrawn)
+  {
+    tv.fillRect(38, 90, 184, 8, 0x00);
+    lastChargeDiagStr[0] = '\0';
+    chargeDiagDrawn = false;
   }
 
   // -------- Phone Key Detection Warning --------//
