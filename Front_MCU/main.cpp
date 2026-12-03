@@ -40,9 +40,10 @@ bool map_sensor_fault = false;
 unsigned long lastMapReadTime = 0;
 
 // --- DFCO Configuration ---
-#define DFCO_ENGAGE_RPM 1500
+#define DFCO_ENGAGE_RPM 1350
 #define DFCO_DISENGAGE_RPM 1000
-#define DFCO_ENGAGE_DELAY_MS 1000
+#define DFCO_ENGAGE_DELAY_MS 400
+#define DFCO_MIN_SPEED_KMH 10
 #define DFCO_ENGINE_WARM_ADC 636   // Engine warm (>60°C with 2.3kΩ pull-down)
 #define DFCO_INJ_WINDOW_TICKS 8000 // 8000 ticks @ 0.5us/tick = 4000us (safe window before next cylinder fires)
 #define MAX_INJ_ACTIVE_MS 30       // 30ms max pulse timeout to prevent telemetry lockup
@@ -469,10 +470,10 @@ void loop()
     interrupts();
   }
 
-  if (rpm > DFCO_ENGAGE_RPM && th_Pos == 1 && temp_avg > DFCO_ENGINE_WARM_ADC)
+  if (rpm > DFCO_ENGAGE_RPM && spd >= DFCO_MIN_SPEED_KMH && th_Pos == 1 && temp_avg > DFCO_ENGINE_WARM_ADC)
   {
     if (last_inj_check == 0)
-      last_inj_check = currentMillis; // Start 1000ms timer
+      last_inj_check = currentMillis; // Start DFCO engage delay timer
     if (currentMillis - last_inj_check >= DFCO_ENGAGE_DELAY_MS && !injDisable)
     {
       // Safe cut window: right after monitored injector finishes, before the next cylinder fires

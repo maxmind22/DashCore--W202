@@ -35,6 +35,9 @@
 // --- Alternator Regulator Constants ---
 #define REGULATOR_V_TARGET 13.60f           // LiFePO4 safe full absorption voltage (3.40V/cell)
 #define REGULATOR_I_LIMIT 20.00f            // Maximum continuous battery charging current (A)
+#define REGULATOR_I_LIMIT_REGEN 28.00f             // Boosted battery charge ceiling (A) during DFCO decel (A/C OFF, >= 1400 RPM)
+#define REGULATOR_REGEN_MIN_RPM 1400               // Min RPM for DFCO regen boost (ensures strong alternator cooling fan airflow)
+#define REGULATOR_OC_BOOST_THRESHOLD_REGEN_A 32.0f // Dynamic OC pullback threshold during DFCO regen (+4A above 28A, 8A span to 40A trip)
 #define REGULATOR_V_EMERGENCY 14.20f        // Emergency hardware cut threshold (V)
 #define REGULATOR_RELAY_COOLDOWN_MS 5000    // Latch duration to prevent relay chatter (ms)
 #define REGULATOR_RELAY_RESET_V 13.80f      // Relay re-engages below 13.80V (above LiFePO4 resting/13.60V target, 0.40V below 14.20V emergency)
@@ -360,6 +363,7 @@ constexpr unsigned long BRAKE_CHECK_SETTLE_MS = 100; // Window (ms) to energize 
 #define BLE_SCAN_REFRESH_MS 60000  // Restart the continuous scan periodically to flush NimBLE's internal advertiser cache
 
 // Auto Start-Stop Constants & Wear-Protection Thresholds
+constexpr bool AUTO_STOP_ENABLED = false;                      // Disabled to prevent starter/ring-gear/engine wear; stop manually in heavy traffic
 constexpr unsigned long AUTO_STOP_STANDSTILL_DELAY_MS = 2500;  // 2.5s standstill before stop
 constexpr unsigned long AUTO_STOP_COOLDOWN_MS = 45000;         // 45s engine runtime cooldown between stops
 constexpr int16_t AUTO_STOP_MIN_TEMP_C = 75;                   // Coolant temp >= 75°C

@@ -395,9 +395,11 @@ void regulatorTask(void *pvParameters) {
     float in_vac = vacuum_psi;
     unsigned long in_last_vac = lastVacPacketTime;
     unsigned long in_last_env = lastEnvPacketTime;
+    unsigned long in_last_fast = lastFastPacketTime;
     bool in_map_fault = map_sensor_fault;
     int in_temp = temp_out;
     uint8_t in_ac = ac_switch_state;
+    uint8_t in_dfco = dfco_cut_state;
     bool in_relay_active = starterRelayActive;
     unsigned long in_relay_on_ms = starterRelayOnMs;
     unsigned long in_relay_off_ms = starterRelayOffMs;
@@ -576,6 +578,8 @@ void regulatorTask(void *pvParameters) {
                          (in_last_vac != 0) &&
                          isCanPacketFresh(reg_now, in_last_vac, FRONT_MCU_CAN_TIMEOUT_MS) &&
                          !in_map_fault;
+    bool fast_connected = isCanActiveState(in_state) &&
+                          isCanPacketFresh(reg_now, in_last_fast, FRONT_MCU_CAN_TIMEOUT_MS);
     bool env_connected = isCanActiveState(in_state) &&
                          isCanPacketFresh(reg_now, in_last_env, FRONT_MCU_TIMEOUT_MS);
     bool ac_enabled = env_connected && (in_ac != 0);
@@ -602,15 +606,30 @@ void regulatorTask(void *pvParameters) {
     bool field_cutoff_active = (accel_load_active && !ac_enabled);
     bool ac_zero_charge_active = (accel_load_active && ac_enabled);
 
-    // Current PI Controller (20.00A normal ceiling; 0.00A during high load with A/C ON)
-    // Smooth baseline PI up to 25A; progressive dynamic pullback & faster ramp-down above 25A.
-    float active_i_limit = ac_zero_charge_active ? REGULATOR_I_LIMIT_AC_LOAD : REGULATOR_I_LIMIT;
+    // --- DFCO Regenerative Deceleration Current Boost (Alternator-Safe) ---
+    // During active DFCO overrun with A/C OFF and RPM >= 1400 (good alternator cooling),
+    // raise the battery charge ceiling from 20A -> 28A to recover post-start / post-accel
+    // draw on free braking energy without altering normal 13.60V / 20A cruise charging.
+    bool dfco_regen_active = (engine_charging_allowed && !delay_active && !accel_load_active &&
+                              fast_connected && env_connected &&
+                              (in_dfco != 0) && !ac_enabled &&
+                              (in_rpm >= REGULATOR_REGEN_MIN_RPM));
+
+    // Current PI Controller (20.00A normal; 28.00A during DFCO regen w/ A/C OFF; 0.00A high-load w/ A/C ON)
+    // Smooth baseline PI up to OC boost threshold; progressive dynamic pullback & faster ramp-down above it.
+    float active_i_limit = ac_zero_charge_active
+                               ? REGULATOR_I_LIMIT_AC_LOAD
+                               : (dfco_regen_active ? REGULATOR_I_LIMIT_REGEN : REGULATOR_I_LIMIT);
     float err_i = active_i_limit - new_c;
-    float oc_excess = new_c - REGULATOR_OC_BOOST_THRESHOLD_A;
+    float oc_boost_thresh = dfco_regen_active ? REGULATOR_OC_BOOST_THRESHOLD_REGEN_A : REGULATOR_OC_BOOST_THRESHOLD_A;
+    float oc_boost_span = dfco_regen_active
+                              ? (EMERGENCY_OVERCURRENT_A - REGULATOR_OC_BOOST_THRESHOLD_REGEN_A)
+                              : REGULATOR_OC_BOOST_SPAN_A;
+    float oc_excess = new_c - oc_boost_thresh;
     if (oc_excess < 0.0f) {
       oc_excess = 0.0f;
     }
-    float oc_scale = constrain(oc_excess / REGULATOR_OC_BOOST_SPAN_A, 0.0f, 1.0f);
+    float oc_scale = constrain(oc_excess / oc_boost_span, 0.0f, 1.0f);
     float p_term_i = Kp_i * err_i - (REGULATOR_OC_KP_BOOST_MAX * oc_scale) * oc_excess;
     float eff_Ki_i = Ki_i + (REGULATOR_OC_KI_BOOST_MAX * oc_scale);
     float target_pwm_i = p_term_i + integral_i;

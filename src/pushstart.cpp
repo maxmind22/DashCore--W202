@@ -850,21 +850,22 @@ void processPushStart(unsigned long now)
     // Relays: ACC ON, IGN ON, START OFF (Engine running)
     setRelays(true, true, false);
 
-    // Track continuous standstill duration (spd == 0 with brake held)
-    if (spd == 0 && brakeHeld)
+    // Auto Start-Stop evaluation with wear-protection gates (controlled by AUTO_STOP_ENABLED)
+    if (AUTO_STOP_ENABLED)
     {
-      if (standstillStartTime == 0)
+      // Track continuous standstill duration (spd == 0 with brake held)
+      if (spd == 0 && brakeHeld)
       {
-        standstillStartTime = now;
+        if (standstillStartTime == 0)
+        {
+          standstillStartTime = now;
+        }
       }
-    }
-    else
-    {
-      standstillStartTime = 0;
-    }
+      else
+      {
+        standstillStartTime = 0;
+      }
 
-    // Auto Start-Stop evaluation with aggressive wear-protection gates (always enabled)
-    {
       bool autoStopPermitted = (lastEngineStartTime != 0) &&
                                (now - lastEngineStartTime >= AUTO_STOP_COOLDOWN_MS) &&
                                (temp_out >= AUTO_STOP_MIN_TEMP_C) &&
@@ -884,6 +885,10 @@ void processPushStart(unsigned long now)
         standstillStartTime = 0;
         break;
       }
+    }
+    else
+    {
+      standstillStartTime = 0;
     }
 
     // Handle Engine Stall Safety with confirmation debounce
