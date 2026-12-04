@@ -39,21 +39,38 @@
 #define REGULATOR_REGEN_MIN_RPM 1400               // Min RPM for DFCO regen boost (ensures strong alternator cooling fan airflow)
 #define REGULATOR_OC_BOOST_THRESHOLD_REGEN_A 32.0f // Dynamic OC pullback threshold during DFCO regen (+4A above 28A, 8A span to 40A trip)
 #define REGULATOR_V_EMERGENCY 14.20f        // Emergency hardware cut threshold (V)
+#define REGULATOR_V_EMERGENCY_HARD 14.60f   // Fast hardware-fault cut threshold (V) for shorted field MOSFET / runaway
 #define REGULATOR_RELAY_COOLDOWN_MS 5000    // Latch duration to prevent relay chatter (ms)
 #define REGULATOR_RELAY_RESET_V 13.80f      // Relay re-engages below 13.80V (above LiFePO4 resting/13.60V target, 0.40V below 14.20V emergency)
-#define REGULATOR_EMERGENCY_OV_MS 90UL      // Continuous >= 14.20V duration (ms) to latch emergency field relay (ignores single-sample load-dump spikes)
+#define REGULATOR_EMERGENCY_OV_MS 180UL     // Continuous >= 14.20V duration (ms) to latch emergency field relay (allows dynamic pullback + rotor decay)
+#define REGULATOR_EMERGENCY_OV_HARD_MS 60UL // Continuous >= 14.60V duration (ms) for fast hardware-fault relay trip
 #define REGULATOR_EMERGENCY_OC_MS 250UL     // Continuous > 40.0A duration (ms) to latch emergency relay (allows dynamic pullback + rotor decay)
-#define REGULATOR_EMERGENCY_OV_MIN_SAMPLES 2 // Minimum valid ADC samples for OV trip
+#define REGULATOR_EMERGENCY_OV_MIN_SAMPLES 3      // Minimum valid ADC samples for >= 14.20V OV trip
+#define REGULATOR_EMERGENCY_OV_HARD_MIN_SAMPLES 2 // Minimum valid ADC samples for >= 14.60V hard OV trip
 #define REGULATOR_EMERGENCY_OC_MIN_SAMPLES 3 // Minimum valid ADC samples for OC trip
 #define REGULATOR_SENSOR_ERROR_SAMPLES 12   // Minimum consecutive failed ADC loops before asserting sensor_error
 #define REGULATOR_SENSOR_ERROR_MS 300UL     // Minimum continuous ADC failure duration (ms) before asserting sensor_error & opening field relay
 #define REGULATOR_RAMP_UP_PER_SEC 350.0f    // Soft-start slew rate (~2.9s for 0 -> 100% PWM)
-#define REGULATOR_RAMP_DOWN_PER_SEC 500.0f  // Smooth baseline ramp-down rate <= 25A (prevents current plunge)
+#define REGULATOR_RAMP_DOWN_PER_SEC 500.0f  // Smooth baseline ramp-down rate <= 25A & <= 13.72V (prevents current/voltage plunge)
 #define REGULATOR_RAMP_DOWN_MAX_PER_SEC 2200.0f // Peak dynamic downward slew rate during large overcurrent (smooth arrest, no step cut)
 #define REGULATOR_OC_BOOST_THRESHOLD_A 25.0f    // Current (A) above which dynamic overcurrent pullback & faster ramp-down engage
 #define REGULATOR_OC_BOOST_SPAN_A 15.0f         // Overshoot span above boost threshold (25A -> 40A) to reach full dynamic response
 #define REGULATOR_OC_KP_BOOST_MAX 35.0f         // Additional progressive proportional pullback above 25A (counts/A at full scale)
 #define REGULATOR_OC_KI_BOOST_MAX 28.0f         // Additional integral unwind gain above 25A (counts/(A·s) at full scale)
+#define REGULATOR_OV_RAMP_DOWN_MAX_PER_SEC 10000.0f // Peak dynamic downward slew during overvoltage (arrests rotor flux before 14.20V)
+#define REGULATOR_OV_BOOST_THRESHOLD_V 13.72f       // Voltage (V) above which progressive OV pullback & faster ramp-down engage
+#define REGULATOR_OV_BOOST_SPAN_V 0.33f             // Overshoot span above boost threshold (13.72V -> 14.05V) to reach full dynamic response
+#define REGULATOR_OV_KP_BOOST_MAX 6000.0f           // Additional progressive proportional pullback above 13.72V (counts/V at full scale)
+#define REGULATOR_OV_KI_BOOST_MAX 1800.0f           // Additional integral unwind gain above 13.72V (counts/(V·s) at full scale)
+#define REGULATOR_OV_KD_BOOST 90.0f                 // Rising dV/dt lead gain (counts/(V/s)), gated strictly above 13.72V
+#define REGULATOR_OV_DV_DEADBAND_V_S 1.0f           // Rising dV/dt deadband (V/s) above OV boost threshold
+#define REGULATOR_OV_DV_SPAN_V_S 5.0f               // Rising dV/dt span (V/s) above deadband for full OV ramp-down boost
+#define REGULATOR_UV_RAMP_UP_MAX_PER_SEC 1000.0f    // Faster upward slew on heavy load turn-on (guarded on active battery discharge)
+#define REGULATOR_UV_RAMP_THRESHOLD_V 13.45f        // Voltage (V) below which load-step upward slew boost can engage
+#define REGULATOR_UV_RAMP_SPAN_V 0.45f              // Undervoltage span (13.45V -> 13.00V) for full voltage scale
+#define REGULATOR_UV_RAMP_DISCHARGE_A -2.0f         // Require active battery discharge (< -2A) so soft-start charging stays at 350/s
+#define REGULATOR_UV_RAMP_DISCHARGE_SPAN_A 10.0f    // Discharge current span (-2A -> -12A) for full current scale
+#define REGULATOR_UV_RAMP_MIN_PWM 100.0f            // Require established excitation before boosting ramp-up (preserves cold soft-start)
 #define FUEL_ADC_INTERVAL_US 100000UL       // Fuel sender ADC read interval (100ms)
 
 // --- MAP / Vacuum Sensor Feature Toggle & Atmospheric Load Model ---
@@ -84,8 +101,8 @@ inline bool isBaroValid() {
 #define CURRENT_EMA_ALPHA        0.60f     // Current EMA coefficient (~18.5ms tau @ ~17ms loop, fast surge response)
 
 // --- PID Gains (tuned for ~17ms loop / ~20 PWM counts per Amp plant response) ---
-#define PID_KP_VOLTAGE  1000.0f  // PWM counts per Volt error
-#define PID_KI_VOLTAGE  240.0f   // PWM counts per Volt·second error
+#define PID_KP_VOLTAGE  1200.0f  // Smooth baseline PWM counts per Volt error (<= 13.72V)
+#define PID_KI_VOLTAGE  300.0f   // Smooth baseline PWM counts per Volt·second error (<= 13.72V)
 #define PID_KP_CURRENT   22.0f   // Smooth baseline PWM counts per Amp error (<= 25A)
 #define PID_KI_CURRENT   14.0f   // Smooth baseline PWM counts per Amp·second error (<= 25A)
 

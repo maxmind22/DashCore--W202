@@ -161,8 +161,10 @@ void regulatorTask(void *pvParameters) {
   int consecutive_failures = 0;
   unsigned long sensor_fail_start_ms = 0;
   unsigned long ov_start_ms = 0;
+  unsigned long ov_hard_start_ms = 0;
   unsigned long oc_start_ms = 0;
   uint8_t ov_samples = 0;
+  uint8_t ov_hard_samples = 0;
   uint8_t oc_samples = 0;
   uint8_t last_adc_v_err = ADC_ERR_NONE;
   uint8_t last_adc_c_err = ADC_ERR_NONE;
@@ -194,6 +196,10 @@ void regulatorTask(void *pvParameters) {
   static unsigned long last_regulator_time = 0;
   static uint32_t last_fuel_time = 0;
   static unsigned long relay_trip_time = 0;
+  float prev_v_ctrl = 0.0f;
+  bool prev_v_ctrl_init = false;
+  float dv_dt_filt = 0.0f;
+  bool cv_soft_recovering = false;
 
   unsigned long runningStartTime = 0;
   const unsigned long CHARGE_DELAY_MS = 2000; // 2 seconds delay before charging starts
@@ -317,6 +323,18 @@ void regulatorTask(void *pvParameters) {
         ov_samples = 0;
       }
 
+      if (new_v >= REGULATOR_V_EMERGENCY_HARD) {
+        if (ov_hard_start_ms == 0) {
+          ov_hard_start_ms = prot_stamp;
+        }
+        if (ov_hard_samples < 255) {
+          ov_hard_samples++;
+        }
+      } else {
+        ov_hard_start_ms = 0;
+        ov_hard_samples = 0;
+      }
+
       if (new_c > EMERGENCY_OVERCURRENT_A) {
         if (oc_start_ms == 0) {
           oc_start_ms = prot_stamp;
@@ -329,9 +347,13 @@ void regulatorTask(void *pvParameters) {
         oc_samples = 0;
       }
     }
-    bool trip_ov = (ov_start_ms != 0 &&
-                    ov_samples >= REGULATOR_EMERGENCY_OV_MIN_SAMPLES &&
-                    (uint32_t)(prot_now - ov_start_ms) >= REGULATOR_EMERGENCY_OV_MS);
+    bool trip_ov_soft = (ov_start_ms != 0 &&
+                         ov_samples >= REGULATOR_EMERGENCY_OV_MIN_SAMPLES &&
+                         (uint32_t)(prot_now - ov_start_ms) >= REGULATOR_EMERGENCY_OV_MS);
+    bool trip_ov_hard = (ov_hard_start_ms != 0 &&
+                         ov_hard_samples >= REGULATOR_EMERGENCY_OV_HARD_MIN_SAMPLES &&
+                         (uint32_t)(prot_now - ov_hard_start_ms) >= REGULATOR_EMERGENCY_OV_HARD_MS);
+    bool trip_ov = (trip_ov_soft || trip_ov_hard);
     bool trip_oc = (oc_start_ms != 0 &&
                     oc_samples >= REGULATOR_EMERGENCY_OC_MIN_SAMPLES &&
                     (uint32_t)(prot_now - oc_start_ms) >= REGULATOR_EMERGENCY_OC_MS);
@@ -566,10 +588,7 @@ void regulatorTask(void *pvParameters) {
     float Ki_i = base_Ki_i;
 
     // --- 7. Dual Parallel PI Regulators (CC/CV) ---
-    // Voltage PI Controller (Target 13.60V)
-    float err_v = REGULATOR_V_TARGET - new_v;
-    float p_term_v = Kp_v * err_v;
-    float target_pwm_v = p_term_v + integral_v;
+    bool hard_reset = (!engine_charging_allowed || delay_active || sensor_error || relay_latched);
 
     // --- Load-Aware Acceleration De-Excitation (Full Field Cutoff or 0A A/C Mode) ---
     static bool accel_load_active = false;
@@ -588,7 +607,7 @@ void regulatorTask(void *pvParameters) {
 
     if (MAP_SENSOR_ENABLED && engine_charging_allowed && vac_connected && engine_warm && !delay_active) {
       if (!accel_load_active) {
-        // Trigger load reduction whenever manifold vacuum drops below 2.0 psi and battery voltage is healthy
+        // Trigger load reduction whenever manifold vacuum drops below 3.0 psi and battery voltage is healthy
         if (in_vac < REGULATOR_LOAD_CUTOFF_VAC_PSI && voltage_safe_for_cutoff) {
           accel_load_active = true;
         }
@@ -615,6 +634,44 @@ void regulatorTask(void *pvParameters) {
                               (in_dfco != 0) && !ac_enabled &&
                               (in_rpm >= REGULATOR_REGEN_MIN_RPM));
 
+    // Filtered voltage rate of change (V/s) for gated rising overvoltage lead
+    if (raw_sample_valid) {
+      if (prev_v_ctrl_init && dt >= 0.001f) {
+        float dv_dt_raw = constrain((new_v - prev_v_ctrl) / dt, -50.0f, 50.0f);
+        dv_dt_filt = 0.5f * dv_dt_raw + 0.5f * dv_dt_filt;
+      }
+      prev_v_ctrl = new_v;
+      prev_v_ctrl_init = true;
+    } else {
+      dv_dt_filt *= 0.5f;
+    }
+
+    // Voltage PI Controller (Target 13.60V)
+    // Smooth baseline PI up to 13.72V; progressive dynamic OV pullback, gated rising dV/dt lead,
+    // and faster ramp-down above 13.72V (mirroring current OC boost).
+    float err_v = REGULATOR_V_TARGET - new_v;
+    if (!hard_reset && !field_cutoff_active && cv_soft_recovering &&
+        err_v <= 0.0f && integral_v > active_pwm) {
+      // Cap stale pre-cutoff integral_v immediately if voltage reaches target at lower PWM (e.g., higher RPM)
+      integral_v = active_pwm;
+      cv_soft_recovering = false;
+    }
+    float ov_excess = new_v - REGULATOR_OV_BOOST_THRESHOLD_V;
+    if (ov_excess < 0.0f) {
+      ov_excess = 0.0f;
+    }
+    float ov_scale = constrain(ov_excess / REGULATOR_OV_BOOST_SPAN_V, 0.0f, 1.0f);
+    float ov_dv_lead = 0.0f;
+    float ov_dv_ramp_scale = 0.0f;
+    if (ov_excess > 0.0f && dv_dt_filt > REGULATOR_OV_DV_DEADBAND_V_S) {
+      float dv_over = dv_dt_filt - REGULATOR_OV_DV_DEADBAND_V_S;
+      ov_dv_lead = REGULATOR_OV_KD_BOOST * dv_over;
+      ov_dv_ramp_scale = constrain(dv_over / REGULATOR_OV_DV_SPAN_V_S, 0.0f, 1.0f);
+    }
+    float p_term_v = Kp_v * err_v - (REGULATOR_OV_KP_BOOST_MAX * ov_scale) * ov_excess - ov_dv_lead;
+    float eff_Ki_v = Ki_v + (REGULATOR_OV_KI_BOOST_MAX * ov_scale);
+    float target_pwm_v = p_term_v + integral_v;
+
     // Current PI Controller (20.00A normal; 28.00A during DFCO regen w/ A/C OFF; 0.00A high-load w/ A/C ON)
     // Smooth baseline PI up to OC boost threshold; progressive dynamic pullback & faster ramp-down above it.
     float active_i_limit = ac_zero_charge_active
@@ -639,20 +696,55 @@ void regulatorTask(void *pvParameters) {
     float clamped_pwm = constrain(commanded_pwm, 0.0f, 1023.0f);
 
     // --- 8. Field Soft-Start Slew Rate Limiter & Integrator Anti-Windup ---
-    float ramp_down_per_sec = REGULATOR_RAMP_DOWN_PER_SEC +
-                              (REGULATOR_RAMP_DOWN_MAX_PER_SEC - REGULATOR_RAMP_DOWN_PER_SEC) * oc_scale;
-    float max_step_up = REGULATOR_RAMP_UP_PER_SEC * dt;
+    float ov_ramp_scale = (ov_scale > ov_dv_ramp_scale) ? ov_scale : ov_dv_ramp_scale;
+    float ramp_down_oc = REGULATOR_RAMP_DOWN_PER_SEC +
+                         (REGULATOR_RAMP_DOWN_MAX_PER_SEC - REGULATOR_RAMP_DOWN_PER_SEC) * oc_scale;
+    float ramp_down_ov = REGULATOR_RAMP_DOWN_PER_SEC +
+                         (REGULATOR_OV_RAMP_DOWN_MAX_PER_SEC - REGULATOR_RAMP_DOWN_PER_SEC) * ov_ramp_scale;
+    float ramp_down_per_sec = (ramp_down_ov > ramp_down_oc) ? ramp_down_ov : ramp_down_oc;
+
+    float uv_ramp_scale = 0.0f;
+    if (active_pwm >= REGULATOR_UV_RAMP_MIN_PWM && !cv_soft_recovering &&
+        new_v < REGULATOR_UV_RAMP_THRESHOLD_V &&
+        new_c < REGULATOR_UV_RAMP_DISCHARGE_A) {
+      float uv_v_scale = constrain((REGULATOR_UV_RAMP_THRESHOLD_V - new_v) / REGULATOR_UV_RAMP_SPAN_V, 0.0f, 1.0f);
+      float uv_i_scale = constrain((REGULATOR_UV_RAMP_DISCHARGE_A - new_c) / REGULATOR_UV_RAMP_DISCHARGE_SPAN_A, 0.0f, 1.0f);
+      uv_ramp_scale = uv_v_scale * uv_i_scale;
+    }
+    float ramp_up_per_sec = REGULATOR_RAMP_UP_PER_SEC +
+                            (REGULATOR_UV_RAMP_UP_MAX_PER_SEC - REGULATOR_RAMP_UP_PER_SEC) * uv_ramp_scale;
+    float max_step_up = ramp_up_per_sec * dt;
     float max_step_down = ramp_down_per_sec * dt;
 
-    bool hard_reset = (!engine_charging_allowed || delay_active || sensor_error || relay_latched);
     if (hard_reset) {
       active_pwm = 0.0f;
       integral_v = 0.0f;
       integral_i = 0.0f;
-    } else if (field_cutoff_active || new_v >= REGULATOR_V_EMERGENCY) {
-      // Cut field excitation immediately for zero alternator drag or transient load-dump spike,
+      cv_soft_recovering = false;
+      dv_dt_filt = 0.0f;
+      prev_v_ctrl_init = false;
+    } else if (field_cutoff_active) {
+      // Cut field excitation immediately for zero alternator drag,
       // but freeze integrators at their pre-cutoff operating point so charging recovers without a 10s ramp delay
       active_pwm = 0.0f;
+      cv_soft_recovering = true;
+      if (new_v >= REGULATOR_V_EMERGENCY && isfinite(err_v) && isfinite(dt) && integral_v > 0.0f) {
+        integral_v = constrain(integral_v + (eff_Ki_v * err_v * dt), 0.0f, 1023.0f);
+        if (integral_i > integral_v) {
+          integral_i = integral_v;
+        }
+      }
+    } else if (new_v >= REGULATOR_V_EMERGENCY) {
+      // Cut field excitation immediately on emergency overvoltage and actively unwind integral_v
+      // so recovery below 14.20V resumes at reduced excitation instead of re-spiking
+      active_pwm = 0.0f;
+      cv_soft_recovering = false;
+      if (isfinite(err_v) && isfinite(dt) && integral_v > 0.0f) {
+        integral_v = constrain(integral_v + (eff_Ki_v * err_v * dt), 0.0f, 1023.0f);
+      }
+      if (integral_i > integral_v) {
+        integral_i = integral_v;
+      }
     } else {
       bool slew_limiting_up = (clamped_pwm > active_pwm + max_step_up);
 
@@ -666,15 +758,18 @@ void regulatorTask(void *pvParameters) {
 
       // Bumpless Transfer & Anti-Windup Tracking:
       // Lower-rail saturation checks the integrator itself (<= 0) rather than clamped_pwm <= 0,
-      // so a large negative P-term during an overcurrent spike cannot freeze integral_i high.
+      // so a large negative P-term during an overcurrent or overvoltage spike cannot freeze the integrator high.
       if (target_pwm_v <= target_pwm_i) {
         // Voltage loop is in control (CV Mode)
         bool saturated = ((clamped_pwm >= 1023.0f || slew_limiting_up) && err_v > 0.0f) ||
                          (integral_v <= 0.0f && err_v < 0.0f);
         if (isfinite(err_v) && isfinite(dt) && !saturated) {
-          integral_v += (Ki_v * err_v * dt);
+          integral_v += (eff_Ki_v * err_v * dt);
         }
         integral_v = constrain(integral_v, 0.0f, 1023.0f);
+        if (!slew_limiting_up && active_pwm >= integral_v) {
+          cv_soft_recovering = false;
+        }
         // Track current integrator to applied PWM (and cap immediately if current crosses limit during soft-start)
         if (!slew_limiting_up || err_i <= 0.0f) {
           integral_i = active_pwm;
@@ -689,6 +784,9 @@ void regulatorTask(void *pvParameters) {
           integral_i += (eff_Ki_i * err_i * dt);
         }
         integral_i = constrain(integral_i, 0.0f, 1023.0f);
+        if (!slew_limiting_up) {
+          cv_soft_recovering = false;
+        }
         // Track voltage integrator without letting a temporary P-term dip drag CV below CC
         if (!slew_limiting_up || active_pwm < integral_v) {
           integral_v = (active_pwm > integral_i) ? active_pwm : integral_i;
