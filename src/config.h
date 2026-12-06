@@ -57,14 +57,14 @@
 #define REGULATOR_OC_BOOST_SPAN_A 15.0f         // Overshoot span above boost threshold (25A -> 40A) to reach full dynamic response
 #define REGULATOR_OC_KP_BOOST_MAX 35.0f         // Additional progressive proportional pullback above 25A (counts/A at full scale)
 #define REGULATOR_OC_KI_BOOST_MAX 28.0f         // Additional integral unwind gain above 25A (counts/(A·s) at full scale)
-#define REGULATOR_OV_RAMP_DOWN_MAX_PER_SEC 10000.0f // Peak dynamic downward slew during overvoltage (arrests rotor flux before 14.20V)
-#define REGULATOR_OV_BOOST_THRESHOLD_V 13.72f       // Voltage (V) above which progressive OV pullback & faster ramp-down engage
-#define REGULATOR_OV_BOOST_SPAN_V 0.33f             // Overshoot span above boost threshold (13.72V -> 14.05V) to reach full dynamic response
-#define REGULATOR_OV_KP_BOOST_MAX 6000.0f           // Additional progressive proportional pullback above 13.72V (counts/V at full scale)
-#define REGULATOR_OV_KI_BOOST_MAX 1800.0f           // Additional integral unwind gain above 13.72V (counts/(V·s) at full scale)
-#define REGULATOR_OV_KD_BOOST 90.0f                 // Rising dV/dt lead gain (counts/(V/s)), gated strictly above 13.72V
-#define REGULATOR_OV_DV_DEADBAND_V_S 1.0f           // Rising dV/dt deadband (V/s) above OV boost threshold
+#define REGULATOR_OV_RAMP_DOWN_MAX_PER_SEC 10000.0f // Peak dynamic downward slew during OV guard (arrests rotor flux before 14.20V)
+#define REGULATOR_OV_GUARD_THRESHOLD_V 14.00f       // Fast median-filtered voltage (V) above which soft OV ceiling trim engages (leaves <=14.0V transients undisturbed)
+#define REGULATOR_OV_GUARD_SPAN_V 0.25f             // Overshoot span above guard threshold (14.00V -> 14.25V) for full OV trim & ramp-down boost
+#define REGULATOR_OV_GUARD_KP_MAX 5000.0f           // Progressive proportional PWM trim above 14.00V (counts/V at full scale)
+#define REGULATOR_OV_KD_BOOST 90.0f                 // Rising dV/dt lead gain (counts/(V/s)), gated strictly above 14.00V
+#define REGULATOR_OV_DV_DEADBAND_V_S 1.0f           // Rising dV/dt deadband (V/s) above OV guard threshold
 #define REGULATOR_OV_DV_SPAN_V_S 5.0f               // Rising dV/dt span (V/s) above deadband for full OV ramp-down boost
+#define REGULATOR_OV_EMERG_UNWIND_PER_S 400.0f      // Moderate inner integrator unwind rate (PWM counts/s) while v_fast_med >= 14.20V
 #define REGULATOR_UV_RAMP_UP_MAX_PER_SEC 1000.0f    // Faster upward slew on heavy load turn-on (guarded on active battery discharge)
 #define REGULATOR_UV_RAMP_THRESHOLD_V 13.45f        // Voltage (V) below which load-step upward slew boost can engage
 #define REGULATOR_UV_RAMP_SPAN_V 0.45f              // Undervoltage span (13.45V -> 13.00V) for full voltage scale
@@ -100,9 +100,13 @@ inline bool isBaroValid() {
 #define VOLTAGE_EMA_ALPHA        0.85f     // Voltage EMA coefficient (~9ms tau @ ~17ms loop)
 #define CURRENT_EMA_ALPHA        0.60f     // Current EMA coefficient (~18.5ms tau @ ~17ms loop, fast surge response)
 
-// --- PID Gains (tuned for ~17ms loop / ~20 PWM counts per Amp plant response) ---
-#define PID_KP_VOLTAGE  1200.0f  // Smooth baseline PWM counts per Volt error (<= 13.72V)
-#define PID_KI_VOLTAGE  300.0f   // Smooth baseline PWM counts per Volt·second error (<= 13.72V)
+// --- Cascaded Outer Slow Voltage Loop (sets I_cmd -> 0A at 13.60V) ---
+#define REGULATOR_V_CHG_TAU_S      0.75f  // Heavy dt-invariant LPF time constant (s) for charging voltage reference
+#define REGULATOR_CV_KP_A_PER_V    60.0f  // Outer CV proportional gain (A per Volt error)
+#define REGULATOR_CV_KI_A_PER_VS   25.0f  // Outer CV integral gain (A per Volt·second error)
+#define REGULATOR_CV_I_CMD_MIN     -4.0f  // Lower bound on outer current command (A): cancels Hall zero-offset drift & settles cleanly to 13.60V
+
+// --- Fast Inner Current PI Gains (tuned for ~17ms loop / ~20 PWM counts per Amp plant response) ---
 #define PID_KP_CURRENT   22.0f   // Smooth baseline PWM counts per Amp error (<= 25A)
 #define PID_KI_CURRENT   14.0f   // Smooth baseline PWM counts per Amp·second error (<= 25A)
 
