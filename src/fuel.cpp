@@ -3,6 +3,7 @@
 #include "globals.h"
 #include <ESP_8_BIT_GFX.h>
 #include <Preferences.h>
+#include <esp_task_wdt.h>
 
 struct CalibrationPoint {
   int16_t rawValue;
@@ -36,7 +37,7 @@ float getFuelPercent(float rawValue) {
   return 0.0f;
 }
 
-void resetFuelTripData(unsigned long now) {
+void resetFuelTripData(unsigned long now, bool showHudBanner) {
   total_fuel_liters = 0.0;
   total_distance_km = 0.0;
   total_fuel_saved_liters = 0.0;
@@ -51,11 +52,19 @@ void resetFuelTripData(unsigned long now) {
   accumulated_eco_crank_net_us = 0.0f;
   portEXIT_CRITICAL(&dataMux);
 
+  if (esp_task_wdt_status(nullptr) == ESP_OK) {
+    esp_task_wdt_reset();
+  }
   saveTripDataToNVS();
-  tv.setCursor(WARNING_X + 40, WARNING_Y + 50);
-  tv.setTextColor(0xFF);
-  tv.print("RESET DONE!");
-  resetPrintTime = (now != 0) ? now : millis();
+  if (esp_task_wdt_status(nullptr) == ESP_OK) {
+    esp_task_wdt_reset();
+  }
+  if (showHudBanner) {
+    tv.setCursor(WARNING_X + 40, WARNING_Y + 50);
+    tv.setTextColor(0xFF);
+    tv.print("RESET DONE!");
+    resetPrintTime = (now != 0) ? now : millis();
+  }
 }
 
 // Trip totals are stored as double under new keys ("*_d"). The legacy float keys

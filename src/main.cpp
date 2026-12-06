@@ -3,6 +3,7 @@
 #include "display.h"
 #include "regulator.h"
 #include "pushstart.h"
+#include "menu.h"
 #include "can_comm.h"
 #include "fuel.h"
 #include "security.h"
@@ -27,8 +28,8 @@ static float smoothVal = 0.0f;
 static float fuel_percent_f = 0.0f;
 static int16_t lastValue = 0;
 static int16_t raw = 0;
-static int16_t last_v = 0;
-static int16_t last_t = 0;
+static int16_t last_v = -1;
+static int16_t last_t = -1;
 static int16_t last_spd = -1;
 static uint16_t goodSamples = 0;
 static uint16_t badSamples = 0;
@@ -77,6 +78,7 @@ void setup()
   // unexpectedly (panic / task WDT / brownout) while the engine was running.
   // Power-on: RTC_NOINIT memory holds garbage. Deep-sleep wake: always an intentional stop.
   esp_reset_reason_t resetReason = esp_reset_reason();
+  bootResetReason = resetReason;
   bool crashWhileRunning = (resetReason != ESP_RST_POWERON &&
                             resetReason != ESP_RST_DEEPSLEEP &&
                             rtc_run_marker == RTC_RUN_MARKER_MAGIC &&
@@ -137,6 +139,7 @@ void setup()
   adc.setGain(GAIN_ONE); // 1x gain for ±4.096V range, adjust if your input
                          // exceeds this
   adc.setDataRate(RATE_ADS1115_250SPS);
+  loadSettingsFromNVS(); // Load persisted menu toggles (Auto-Lock, Valet Mode, Auto Start-Stop) before BLE init
   setupBLESecurity(); // Initialize BLE scanner to detect phone (auto-shuts down upon detection)
   tv.begin();
   tv.copyAfterSwap = true;
@@ -200,7 +203,7 @@ void loop()
     lastCanSendTimeMs = now;
   }
 
-  if (last_clear < 6)
+  if (!isMenuActive() && last_clear < 6)
   {
     tv.fillScreen(0x00);
     drawStaticGauge();
@@ -209,7 +212,7 @@ void loop()
 
   // Show abnormal reset reason (if any) for 30 s once the initial screen clears are done
   static unsigned long resetLabelShownAt = 0;
-  if (abnormalResetLabel != nullptr && last_clear >= 6)
+  if (!isMenuActive() && abnormalResetLabel != nullptr && last_clear >= 6)
   {
     if (resetLabelShownAt == 0)
     {
@@ -226,7 +229,7 @@ void loop()
   }
 
   // Clear reset message after 5 seconds
-  if (resetPrintTime && now - resetPrintTime >= 5000)
+  if (!isMenuActive() && resetPrintTime && now - resetPrintTime >= 5000)
   {
     tv.fillRect(WARNING_X + 40, WARNING_Y + 50, 66, 8, 0x00);
     resetPrintTime = 0;
@@ -349,7 +352,55 @@ void loop()
     }
   }
 
-  if (spd != last_spd || lastTime == 0)
+  // `temp_out` is converted from `raw2` directly inside CanRxTask on Core 0 upon 0x06 arrival,
+  // and `rpm` is zeroed atomically on Core 0 when CAN times out.
+  if (!isCanPacketFresh(now, lastFastPacketTime, FRONT_MCU_CAN_TIMEOUT_MS))
+  {
+    spd = 0;
+  }
+
+  // Process push-start button, BLE events, sleep timers, and interactive menu state
+  processPushStart(now);
+  bool menuOpen = isMenuActive();
+  bool menuClosedNow = consumeMenuJustClosed();
+  if (menuOpen)
+  {
+    if (!isTonePlaying())
+    {
+      digitalWrite(buzzer_pin, LOW);
+    }
+    updateAndRenderMenu(now);
+    if (consumeMenuJustClosed())
+    {
+      menuOpen = false;
+      menuClosedNow = true;
+    }
+  }
+
+  static bool hudForceMetricsRedraw = false;
+  static bool hudForceRpmRedraw = false;
+  static bool hudForceFuelRedraw = false;
+  static bool forceHudCacheReset = false;
+  if (menuClosedNow)
+  {
+    tv.fillScreen(0x00);
+    drawStaticGauge();
+    resetWarningsDisplayCache();
+    last_spd = -1;
+    last_v = -1;
+    last_t = -1;
+    resetPrintTime = 0;
+    if (abnormalResetLabel != nullptr)
+    {
+      resetLabelShownAt = 0;
+    }
+    hudForceMetricsRedraw = true;
+    hudForceRpmRedraw = true;
+    hudForceFuelRedraw = true;
+    forceHudCacheReset = true;
+  }
+
+  if (!menuOpen && (spd != last_spd || lastTime == 0))
   {
     // Clear previous speed number area (prevents character overlap with custom fonts)
     tv.fillRect(80, 149, 85, 38, 0x00);
@@ -373,13 +424,21 @@ void loop()
 
   // --- Display voltage & current ---
   static unsigned long lastMetricsUpdateTime = 0;
-  if (now - lastMetricsUpdateTime >= DISPLAY_METRICS_UPDATE_MS)
+  static char last_bufV[10] = "";
+  static char last_bufI[10] = "";
+  static char last_bufInj[16] = "";
+  if (forceHudCacheReset)
+  {
+    last_bufV[0] = '\0';
+    last_bufI[0] = '\0';
+    last_bufInj[0] = '\0';
+  }
+  if (!menuOpen && (now - lastMetricsUpdateTime >= DISPLAY_METRICS_UPDATE_MS || hudForceMetricsRedraw))
   {
     // Voltage
     float volts = local_voltage_filtered;
     char bufV[10];
     snprintf(bufV, sizeof(bufV), "%5.1fV", volts);
-    static char last_bufV[10] = "";
     if (strcmp(bufV, last_bufV) != 0)
     {
       tv.setCursor(5, 40);
@@ -392,7 +451,6 @@ void loop()
     float current_d = local_current_A_filtered;
     char bufI[10];
     snprintf(bufI, sizeof(bufI), "%5.0fA", current_d);
-    static char last_bufI[10] = "";
     if (strcmp(bufI, last_bufI) != 0)
     {
       tv.setCursor(5, 55);
@@ -404,7 +462,6 @@ void loop()
     // Injector Duty Cycle (%)
     char bufInj[16];
     snprintf(bufInj, sizeof(bufInj), "INJ:%4.1f%% ", live_inj_duty_cycle);
-    static char last_bufInj[16] = "";
     if (strcmp(bufInj, last_bufInj) != 0)
     {
       tv.setCursor(FUEL_X + FUEL_WIDTH + 150, FUEL_Y + 20);
@@ -414,6 +471,7 @@ void loop()
     }
 
     lastMetricsUpdateTime = now;
+    hudForceMetricsRedraw = false;
   }
 
   // --- Fast Vacuum (PSI) Display & Open-Loop Fuel-Waste ECO Warning ---
@@ -423,7 +481,7 @@ void loop()
   static bool vac_drawn = false;
   static char last_bufVac[16] = "";
 
-  if (last_clear < 6)
+  if (last_clear < 6 || forceHudCacheReset)
   {
     vac_drawn = false;
     eco_warning_drawn = false;
@@ -453,22 +511,25 @@ void loop()
                    !local_map_fault && local_baro_valid;
 
   // Vacuum PSI readout: constantly visible, shows "VAC: --- " if disconnected or invalid
-  char bufVac[16];
-  if (vac_valid)
+  if (!menuOpen)
   {
-    snprintf(bufVac, sizeof(bufVac), "VAC:%4.1fpsi", local_vac);
-  }
-  else
-  {
-    snprintf(bufVac, sizeof(bufVac), "VAC: --- ");
-  }
-  if (strcmp(bufVac, last_bufVac) != 0 || !vac_drawn)
-  {
-    tv.setCursor(VACUUM_DISPLAY_X, VACUUM_DISPLAY_Y);
-    tv.setTextColor(0xFF, 0x00);
-    tv.print(bufVac);
-    strcpy(last_bufVac, bufVac);
-    vac_drawn = true;
+    char bufVac[16];
+    if (vac_valid)
+    {
+      snprintf(bufVac, sizeof(bufVac), "VAC:%4.1fpsi", local_vac);
+    }
+    else
+    {
+      snprintf(bufVac, sizeof(bufVac), "VAC: --- ");
+    }
+    if (strcmp(bufVac, last_bufVac) != 0 || !vac_drawn)
+    {
+      tv.setCursor(VACUUM_DISPLAY_X, VACUUM_DISPLAY_Y);
+      tv.setTextColor(0xFF, 0x00);
+      tv.print(bufVac);
+      strcpy(last_bufVac, bufVac);
+      vac_drawn = true;
+    }
   }
 
   // Flashing red "ECO" warning when the warm ECU leaves Closed-Loop (lambda = 1.0):
@@ -553,7 +614,7 @@ void loop()
   eco_beep_active = eco_warning_latched && (eco_zone_ms >= ECO_BEEP_DELAY_MS);
 
   bool eco_should_draw = eco_warning_active && eco_flash_state;
-  if (eco_should_draw != eco_warning_drawn)
+  if (!menuOpen && eco_should_draw != eco_warning_drawn)
   {
     if (eco_should_draw)
     {
@@ -689,7 +750,13 @@ void loop()
       (currentState == STATE_RUNNING && startedRunningTime != 0 &&
        (now - startedRunningTime < 5000));
 
-  if (show_crank_amps)
+  if (forceHudCacheReset)
+  {
+    was_cranking_amps_drawn = false;
+    was_starter_metrics_drawn = false;
+  }
+
+  if (!menuOpen && show_crank_amps)
   {
     if (!was_cranking_amps_drawn)
     {
@@ -710,7 +777,7 @@ void loop()
       was_cranking_amps_drawn = true;
     }
   }
-  else if (was_cranking_amps_drawn)
+  else if (!menuOpen && was_cranking_amps_drawn)
   {
     tv.setCursor(5, 70);
     tv.setTextColor(0xFF, 0x00);
@@ -718,7 +785,7 @@ void loop()
     was_cranking_amps_drawn = false;
   }
 
-  if (show_crank_amps && hasStarterForDisplay)
+  if (!menuOpen && show_crank_amps && hasStarterForDisplay)
   {
     if (!was_starter_metrics_drawn)
     {
@@ -762,7 +829,7 @@ void loop()
       was_starter_metrics_drawn = true;
     }
   }
-  else if (was_starter_metrics_drawn)
+  else if (!menuOpen && was_starter_metrics_drawn)
   {
     tv.fillRect(5, 80, 102, 8, 0x00);
     was_starter_metrics_drawn = false;
@@ -774,7 +841,11 @@ void loop()
   int current_rpm = (int)rpm;
   static int last_drawn_rpm = -1;
   static unsigned long lastRpmUpdateTime = 0;
-  if (now - lastRpmUpdateTime >= RPM_UPDATE_INTERVAL_MS)
+  if (forceHudCacheReset)
+  {
+    last_drawn_rpm = -1;
+  }
+  if (!menuOpen && (now - lastRpmUpdateTime >= RPM_UPDATE_INTERVAL_MS || hudForceRpmRedraw))
   {
     if (current_rpm != last_drawn_rpm)
     {
@@ -789,86 +860,17 @@ void loop()
       last_drawn_rpm = current_rpm;
     }
     lastRpmUpdateTime = now;
+    hudForceRpmRedraw = false;
   }
 
-  // `temp_out` is converted from `raw2` directly inside CanRxTask on Core 0 upon 0x06 arrival,
-  // and `rpm` is zeroed atomically on Core 0 when CAN times out.
-  if (!isCanPacketFresh(now, lastFastPacketTime, FRONT_MCU_CAN_TIMEOUT_MS))
+  // =========================== Fuel Calculations & Dynamic Display ============================
+  static float last_inst_val = 0.0f;
+  static bool last_is_moving = false;
+  static float last_avg_l_100km = 0.0f;
+
+  bool doFuelCompute = (lastTime == 0) || (now - lastTime >= FUEL_UPDATE_INTERVAL_MS);
+  if (doFuelCompute)
   {
-    spd = 0;
-  }
-
-  // =========================== Send Dynamic data to display
-  // ============================
-  if (now - lastTime >= FUEL_UPDATE_INTERVAL_MS)
-  {
-    int16_t fill = (int16_t)map(percent, 0, 100, 0, FUEL_HEIGHT - 4); // ----------for fuel gauge
-    fill = constrain(fill, 0, FUEL_HEIGHT - 4);
-    int16_t v = FUEL_HEIGHT - 2 + FUEL_Y - fill;
-    uint8_t fuel_color = (percent <= LOW_FUEL_LEVEL) ? 0xE0 : 0xFF;
-    if (last_v != v || lastTime == 0)
-    {
-      tv.fillRect(FUEL_X + 2, FUEL_Y + 2, FUEL_WIDTH - 4, v - (FUEL_Y + 2),
-                  0x00);
-      tv.fillRect(FUEL_X + 2, v, FUEL_WIDTH - 4, fill, fuel_color);
-      tv.setCursor(FUEL_X, FUEL_Y - 10);
-      tv.setTextColor(
-          0xFF,
-          0x00); // White text on black background to erase old digits cleanly
-      char buf[4];
-      snprintf(buf, sizeof(buf), "%3u", (unsigned)percent);
-      tv.print(buf);
-    }
-
-    //--------------------------------------------------------------------------
-    bool temp_valid = isCanActiveState(currentState) &&
-                      isCanPacketFresh(now, lastEnvPacketTime, FRONT_MCU_TIMEOUT_MS);
-    int effective_temp = temp_valid ? temp_out : 40;
-    int16_t fill2 = (int16_t)map(effective_temp, 40, 120, 0, TEMP_HEIGHT); // ----------for temp gauge
-    int tick_y = 0;
-    fill2 = constrain(fill2, 0, TEMP_HEIGHT);
-    int16_t t = TEMP_HEIGHT + TEMP_Y - fill2;
-    int disp_key = temp_valid ? temp_out : -2; // -2 = "---" while Front MCU is unpowered/offline
-    static int last_temp_disp = -1;
-    if (last_clear < 6)
-    {
-      last_temp_disp = -1;
-    }
-    if (last_t != t || last_temp_disp != disp_key || lastTime == 0)
-    {
-      // Erase previous needle only
-      tv.fillRect(TEMP_X - 5, last_t - 2, TEMP_VALUE_TICK_WIDTH,
-                  TEMP_VALUE_TICK_HEIGHT, 0x00);
-      tv.drawFastVLine(TEMP_X, TEMP_Y, TEMP_HEIGHT, 0xFF);
-      for (int i = 0; i <= 100; i += 25) //---------- draw ticks
-      {
-        tick_y = TEMP_Y + i;
-        tv.fillRect(TEMP_X - 2, tick_y, TEMP_TICKS_WIDTH, TEMP_TICKS_HEIGHT,
-                    0xFF);
-      }
-      if (temp_valid)
-      {
-        // draw temp_value tick only when Front MCU temperature signal is live
-        tv.fillRect(TEMP_X - 5, t - 2, TEMP_VALUE_TICK_WIDTH,
-                    TEMP_VALUE_TICK_HEIGHT, 0xE0);
-      }
-
-      // Display digital temperature readout on top of temp gauge ("---" when Front MCU unpowered)
-      tv.setCursor(TEMP_X - 8, TEMP_Y - 10);
-      uint8_t temp_color = (temp_valid && temp_out >= OVERHEAT_TEMP_C) ? 0xE0 : 0xFF;
-      tv.setTextColor(temp_color, 0x00);
-      char bufTemp[4];
-      if (temp_valid)
-      {
-        snprintf(bufTemp, sizeof(bufTemp), "%3d", temp_out);
-      }
-      else
-      {
-        snprintf(bufTemp, sizeof(bufTemp), "---");
-      }
-      tv.print(bufTemp);
-      last_temp_disp = disp_key;
-    }
 
     // --- Fuel Consumption Calculations ---
     // First pass after boot: lastTime == 0 would make elapsed = whole uptime
@@ -977,17 +979,98 @@ void loop()
                             ? (float)((session_fuel_liters / session_distance_km) * 100.0)
                             : 0.0f;
 
+    last_inst_val = inst_val;
+    last_is_moving = is_moving;
+    last_avg_l_100km = avg_l_100km;
+    lastTime = now;
+  }
+
+  static int last_temp_disp = -1;
+  if (last_clear < 6 || forceHudCacheReset)
+  {
+    last_temp_disp = -1;
+  }
+  forceHudCacheReset = false;
+
+  if (!menuOpen && (doFuelCompute || hudForceFuelRedraw))
+  {
+    int16_t fill = (int16_t)map(percent, 0, 100, 0, FUEL_HEIGHT - 4); // ----------for fuel gauge
+    fill = constrain(fill, 0, FUEL_HEIGHT - 4);
+    int16_t v = FUEL_HEIGHT - 2 + FUEL_Y - fill;
+    uint8_t fuel_color = (percent <= LOW_FUEL_LEVEL) ? 0xE0 : 0xFF;
+    if (last_v != v || last_v == -1)
+    {
+      tv.fillRect(FUEL_X + 2, FUEL_Y + 2, FUEL_WIDTH - 4, v - (FUEL_Y + 2),
+                  0x00);
+      tv.fillRect(FUEL_X + 2, v, FUEL_WIDTH - 4, fill, fuel_color);
+      tv.setCursor(FUEL_X, FUEL_Y - 10);
+      tv.setTextColor(
+          0xFF,
+          0x00); // White text on black background to erase old digits cleanly
+      char buf[4];
+      snprintf(buf, sizeof(buf), "%3u", (unsigned)percent);
+      tv.print(buf);
+    }
+
+    //--------------------------------------------------------------------------
+    bool temp_valid = isCanActiveState(currentState) &&
+                      isCanPacketFresh(now, lastEnvPacketTime, FRONT_MCU_TIMEOUT_MS);
+    int effective_temp = temp_valid ? temp_out : 40;
+    int16_t fill2 = (int16_t)map(effective_temp, 40, 120, 0, TEMP_HEIGHT); // ----------for temp gauge
+    int tick_y = 0;
+    fill2 = constrain(fill2, 0, TEMP_HEIGHT);
+    int16_t t = TEMP_HEIGHT + TEMP_Y - fill2;
+    int disp_key = temp_valid ? temp_out : -2; // -2 = "---" while Front MCU is unpowered/offline
+    if (last_t != t || last_temp_disp != disp_key || last_t == -1)
+    {
+      if (last_t >= 0)
+      {
+        // Erase previous needle only
+        tv.fillRect(TEMP_X - 5, last_t - 2, TEMP_VALUE_TICK_WIDTH,
+                    TEMP_VALUE_TICK_HEIGHT, 0x00);
+      }
+      tv.drawFastVLine(TEMP_X, TEMP_Y, TEMP_HEIGHT, 0xFF);
+      for (int i = 0; i <= 100; i += 25) //---------- draw ticks
+      {
+        tick_y = TEMP_Y + i;
+        tv.fillRect(TEMP_X - 2, tick_y, TEMP_TICKS_WIDTH, TEMP_TICKS_HEIGHT,
+                    0xFF);
+      }
+      if (temp_valid)
+      {
+        // draw temp_value tick only when Front MCU temperature signal is live
+        tv.fillRect(TEMP_X - 5, t - 2, TEMP_VALUE_TICK_WIDTH,
+                    TEMP_VALUE_TICK_HEIGHT, 0xE0);
+      }
+
+      // Display digital temperature readout on top of temp gauge ("---" when Front MCU unpowered)
+      tv.setCursor(TEMP_X - 8, TEMP_Y - 10);
+      uint8_t temp_color = (temp_valid && temp_out >= OVERHEAT_TEMP_C) ? 0xE0 : 0xFF;
+      tv.setTextColor(temp_color, 0x00);
+      char bufTemp[4];
+      if (temp_valid)
+      {
+        snprintf(bufTemp, sizeof(bufTemp), "%3d", temp_out);
+      }
+      else
+      {
+        snprintf(bufTemp, sizeof(bufTemp), "---");
+      }
+      tv.print(bufTemp);
+      last_temp_disp = disp_key;
+    }
+
     // Render fuel and distance metrics to screen
     tv.setTextSize(2);
     tv.setTextColor(0xFF, 0x00);
     char bufInst[20];
-    if (is_moving)
+    if (last_is_moving)
     {
-      snprintf(bufInst, sizeof(bufInst), "%4.1f L/100km", inst_val);
+      snprintf(bufInst, sizeof(bufInst), "%4.1f L/100km", last_inst_val);
     }
     else
     {
-      snprintf(bufInst, sizeof(bufInst), "%4.1f L/h", inst_val);
+      snprintf(bufInst, sizeof(bufInst), "%4.1f L/h", last_inst_val);
     }
     tv.fillRect(90, 210, 160, 16, 0x00); // Clear previous instant readout
     tv.setCursor(90, 210);
@@ -995,7 +1078,7 @@ void loop()
     tv.setTextSize(1);
 
     char bufAvg[20];
-    snprintf(bufAvg, sizeof(bufAvg), "AVG:%5.1f L/100km", avg_l_100km);
+    snprintf(bufAvg, sizeof(bufAvg), "AVG:%5.1f L/100km", last_avg_l_100km);
     tv.fillRect(FUEL_X + FUEL_WIDTH + 5, FUEL_Y, 120, 8,
                 0x00); // Clear previous AVG readout
     tv.setCursor(FUEL_X + FUEL_WIDTH + 5, FUEL_Y);
@@ -1046,10 +1129,10 @@ void loop()
                               ? last_known_avg_l_100km
                               : DEFAULT_CONSUMPTION_L_100KM;
 
-      if (avg_l_100km >= 3.0f && avg_l_100km <= 25.0f)
+      if (last_avg_l_100km >= 3.0f && last_avg_l_100km <= 25.0f)
       {
-        eff_l_100km = avg_l_100km;
-        last_known_avg_l_100km = avg_l_100km;
+        eff_l_100km = last_avg_l_100km;
+        last_known_avg_l_100km = last_avg_l_100km;
       }
 
       float rem_km = (rem_fuel_l / eff_l_100km) * 100.0f;
@@ -1066,12 +1149,14 @@ void loop()
     tv.setTextColor(0xFF, 0x00);
     tv.print(bufRem);
 
-    lastTime = now;
     last_v = v;
     last_t = t;
+    hudForceFuelRedraw = false;
   }
-  warnings(now);
-  processPushStart(now);
+  if (!menuOpen)
+  {
+    warnings(now);
+  }
 
   // Mirror RUNNING state into reset-surviving RTC memory for crash recovery in setup()
   if (currentState == STATE_RUNNING)

@@ -1,5 +1,6 @@
 #include "pushstart.h"
 #include "globals.h"
+#include "menu.h"
 #include "security.h"
 #include "fuel.h" // For resetFuelTripData
 #include "regulator.h"
@@ -24,7 +25,6 @@ enum LockRelayState : uint8_t
   LOCK_PULSE_ACTIVE
 };
 
-static RTC_DATA_ATTR bool vehicleLockDisabled = false;
 static unsigned long lastButtonPressTime = 0;
 static unsigned long autoStopStartTime = 0;
 static unsigned long standstillStartTime = 0;
@@ -46,7 +46,7 @@ static uint16_t toneOffMs = 0;
 
 static void triggerLockPulse(unsigned long now = 0)
 {
-  if (lockRelayState == LOCK_IDLE && !vehicleLockDisabled)
+  if (lockRelayState == LOCK_IDLE && setting_auto_lock)
   {
     pinMode(PIN_RELAY_LOCK, OUTPUT);
     digitalWrite(PIN_RELAY_LOCK, HIGH);
@@ -112,12 +112,9 @@ static void updateToneStateMachine(unsigned long now = 0)
 
 bool isTonePlaying() { return toneState != TONE_IDLE; }
 
-static void playUnlockToggleTone(bool disabled)
+void playMenuTone(int8_t beeps, uint16_t onMs, uint16_t offMs, unsigned long now)
 {
-  if (disabled)
-    queueTone(2, 200, 200); // 2 short beeps
-  else
-    queueTone(1, 300, 0); // 1 long beep
+  queueTone(beeps, onMs, offMs, now);
 }
 
 void playAuthSuccessTone()
@@ -159,12 +156,7 @@ static void processUnlockSignals(unsigned long now = 0)
     unsigned long burstDuration = unlockLastPulseTime - unlockFirstPulseTime;
     if (burstDuration <= 10000)
     {
-      if (unlockPulseCount == 3)
-      {
-        vehicleLockDisabled = !vehicleLockDisabled;
-        playUnlockToggleTone(vehicleLockDisabled);
-      }
-      else if (unlockPulseCount == 6)
+      if (unlockPulseCount == 6 && !phoneAuthorized && !setting_valet_mode && !isMenuActive())
       {
         setPhoneAuthBypass(!phoneAuthBypassed);
         if (phoneAuthBypassed)
@@ -279,10 +271,16 @@ static void enterPowerDownSleep()
   stopTVDisplay();
   delay(10); // Let DMA finish any in-flight transfer
 
+  if (isMenuActive())
+  {
+    closeMenu(millis());
+  }
+
   // 4.1 Ensure BLE scanner is completely shut down and reset session auth
   teardownBLESecurity();
   phoneAuthorized = false;
   phoneAuthBypassed = false;
+  extendedSleepActive = false;
 
   // 5. Stop the ESP32 TWAI CAN controller and put SN65HVD230 into Standby BEFORE relay/rail shutdown
   sleepCANController();
@@ -329,8 +327,8 @@ static void enterPowerDownSleep()
   delay(200);
 
   // 7.1 Activate vehicle locking relay briefly to ensure it remains locked
-  // after sleep (if locking is not temporarily disabled)
-  if (!vehicleLockDisabled)
+  // after sleep (if auto-lock is enabled)
+  if (setting_auto_lock)
   {
     pinMode(PIN_RELAY_LOCK, OUTPUT);
     digitalWrite(PIN_RELAY_LOCK, HIGH); // Ground the lock wire via relay
@@ -436,6 +434,7 @@ void processPushStart(unsigned long now)
   static unsigned long buttonDownTime = 0;
   static bool buttonLongPressHandled = false;
   bool btnShortPressed = false;
+  bool menuOpen = isMenuActive();
 
   if (currentBtnState == LOW)
   {
@@ -444,31 +443,55 @@ void processPushStart(unsigned long now)
       buttonDownTime = now;
       buttonLongPressHandled = false;
     }
-    else if (!buttonLongPressHandled &&
-             now - buttonDownTime >= BUTTON_LONGPRESS_RESET_MS)
+    else if (!buttonLongPressHandled)
     {
-      buttonLongPressHandled = true;
-      if (currentState != STATE_RUNNING && currentState != STATE_CRANKING &&
-          spd == 0)
+      if (menuOpen)
       {
-
-        lastButtonPressTime = now; // avoid immediate short-press transition
-        resetFuelTripData(now);
+        if (now - buttonDownTime >= MENU_CANCEL_HOLD_MS)
+        {
+          buttonLongPressHandled = true;
+          lastButtonPressTime = now;
+          onMenuLongPress(now);
+        }
       }
       else if (currentState == STATE_RUNNING)
       {
-        // Emergency Engine Stop: Long press (3s) forces engine shutdown regardless of speed
-        lastButtonPressTime = now;
-        lastEngineStopTime = now;
-        standstillStartTime = 0;
-        isEcoRestart = false;
-        ecoInjCutActive = false;
-        setRelays(true, false, false); // Keep ACC ON, cut IGN and START
-        currentState = STATE_ACC;
-        stoppedToAcc = true;
-        standbyStartTime = now;
-        emergencyStopLatched = true;   // Prevent auto-sync from re-enabling IGN while rolling
-        queueTone(3, 100, 100, now); // 3 rapid beeps confirm emergency shutdown
+        if (now - buttonDownTime >= BUTTON_LONGPRESS_ESTOP_MS)
+        {
+          // Emergency Engine Stop: Long press (3s) forces engine shutdown regardless of speed
+          buttonLongPressHandled = true;
+          lastButtonPressTime = now;
+          lastEngineStopTime = now;
+          standstillStartTime = 0;
+          isEcoRestart = false;
+          ecoInjCutActive = false;
+          setRelays(true, false, false); // Keep ACC ON, cut IGN and START
+          currentState = STATE_ACC;
+          stoppedToAcc = true;
+          standbyStartTime = now;
+          emergencyStopLatched = true;   // Prevent auto-sync from re-enabling IGN while rolling
+          queueTone(3, 100, 100, now); // 3 rapid beeps confirm emergency shutdown
+        }
+      }
+      else if (currentState != STATE_CRANKING && currentState != STATE_AUTO_STOP && spd == 0)
+      {
+        if (now - buttonDownTime >= MENU_OPEN_HOLD_MS)
+        {
+          buttonLongPressHandled = true;
+          lastButtonPressTime = now; // avoid immediate short-press transition on release
+          if (isPhoneAuthorized())
+          {
+            openMenu(now);
+          }
+          else
+          {
+            if (!isBLEScanning())
+            {
+              triggerBLERescan();
+            }
+            playAuthWarningTone();
+          }
+        }
       }
     }
   }
@@ -480,7 +503,18 @@ void processPushStart(unsigned long now)
       // and not already handled by long-press
       if (!buttonLongPressHandled && buttonDownTime != 0 && (now - buttonDownTime >= 50))
       {
-        btnShortPressed = true;
+        if (isMenuActive())
+        {
+          if (now - lastButtonPressTime >= MENU_BTN_COOLDOWN_MS)
+          {
+            lastButtonPressTime = now;
+            onMenuShortPress(now);
+          }
+        }
+        else
+        {
+          btnShortPressed = true;
+        }
       }
     }
     buttonDownTime = 0;
@@ -550,20 +584,25 @@ void processPushStart(unsigned long now)
   }
 
   // Handle sleep timeouts when system is in Standby (OFF) or ACC/Ignition
-  if (currentState == STATE_STANDBY)
+  if (!isMenuActive())
   {
-    if (now - standbyStartTime > STANDBY_TIMEOUT_MS)
+    if (currentState == STATE_STANDBY)
     {
-      enterPowerDownSleep();
-      return;
+      unsigned long activeTimeout = extendedSleepActive ? EXTENDED_SLEEP_TIMEOUT_MS : STANDBY_TIMEOUT_MS;
+      if (now - standbyStartTime > activeTimeout)
+      {
+        enterPowerDownSleep();
+        return;
+      }
     }
-  }
-  else if (currentState == STATE_ACC || currentState == STATE_IGNITION)
-  {
-    if (now - standbyStartTime > ACCESSORY_TIMEOUT_MS)
+    else if (currentState == STATE_ACC || currentState == STATE_IGNITION)
     {
-      enterPowerDownSleep();
-      return;
+      unsigned long activeTimeout = extendedSleepActive ? EXTENDED_SLEEP_TIMEOUT_MS : ACCESSORY_TIMEOUT_MS;
+      if (now - standbyStartTime > activeTimeout)
+      {
+        enterPowerDownSleep();
+        return;
+      }
     }
   }
 
@@ -577,7 +616,12 @@ void processPushStart(unsigned long now)
     static bool standbyBrakeCheckPending = false;
     static unsigned long standbyBrakeCheckTime = 0;
 
-    if (standbyBrakeCheckPending)
+    if (isMenuActive())
+    {
+      standbyBrakeCheckPending = false;
+      setRelays(false, false, false);
+    }
+    else if (standbyBrakeCheckPending)
     {
       setRelays(true, true, false); // Turn on ACC & IGN to power brake circuit
       if (digitalRead(PIN_INPUT_BRAKE) == LOW)
@@ -642,7 +686,12 @@ void processPushStart(unsigned long now)
     static bool accBrakeCheckPending = false;
     static unsigned long accBrakeCheckTime = 0;
 
-    if (accBrakeCheckPending)
+    if (isMenuActive())
+    {
+      accBrakeCheckPending = false;
+      setRelays(true, false, false);
+    }
+    else if (accBrakeCheckPending)
     {
       setRelays(true, true, false); // Keep IGN on during settle wait
       if (digitalRead(PIN_INPUT_BRAKE) == LOW)
@@ -850,8 +899,8 @@ void processPushStart(unsigned long now)
     // Relays: ACC ON, IGN ON, START OFF (Engine running)
     setRelays(true, true, false);
 
-    // Auto Start-Stop evaluation with wear-protection gates (controlled by AUTO_STOP_ENABLED)
-    if (AUTO_STOP_ENABLED)
+    // Auto Start-Stop evaluation with wear-protection gates (controlled by menu setting_auto_stop)
+    if (setting_auto_stop)
     {
       // Track continuous standstill duration (spd == 0 with brake held)
       if (spd == 0 && brakeHeld)

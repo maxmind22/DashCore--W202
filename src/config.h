@@ -367,10 +367,18 @@ constexpr float DEFAULT_CONSUMPTION_L_100KM = 9.0f; // Baseline consumption (L/1
 #define RTC_TRIP_MAGIC_KEY 0xCAFE4567UL
 
 // Timeout Constants
-constexpr unsigned long STANDBY_TIMEOUT_MS = 60000;     // 1 Minute
-constexpr unsigned long ACCESSORY_TIMEOUT_MS = 3600000; // 1 Hour
+constexpr unsigned long STANDBY_TIMEOUT_MS = 60000;        // 1 Minute
+constexpr unsigned long ACCESSORY_TIMEOUT_MS = 3600000;    // 1 Hour
+constexpr unsigned long EXTENDED_SLEEP_TIMEOUT_MS = 21600000UL; // 6 Hours (menu override)
 constexpr unsigned long BUTTON_COOLDOWN_MS = 500;
-constexpr unsigned long BUTTON_LONGPRESS_RESET_MS = 3000;
+constexpr unsigned long BUTTON_LONGPRESS_ESTOP_MS = 3000;  // 3s hold while running = emergency stop
+constexpr unsigned long MENU_OPEN_HOLD_MS = 2000UL;        // 2s hold while stopped & authorized = open menu
+constexpr unsigned long MENU_CANCEL_HOLD_MS = 1500UL;      // 1.5s hold inside menu = exit immediately
+constexpr unsigned long MENU_ACTIVATE_MS = 5000UL;         // 5s selection dwell = activate item
+constexpr unsigned long MENU_BTN_COOLDOWN_MS = 150UL;      // Snappy tap cooldown inside menu
+constexpr unsigned long MENU_CONFIRM_MS = 1500UL;          // Confirmation banner duration
+constexpr unsigned long MENU_DIAG_TIMEOUT_MS = 30000UL;    // Diagnostics sub-screen timeout
+constexpr unsigned long MENU_PAIR_TIMEOUT_MS = 60000UL;    // BLE pairing sub-screen timeout
 constexpr unsigned long MAX_CRANK_TIME_MS = 5000;
 constexpr unsigned long BRAKE_CHECK_SETTLE_MS = 100; // Window (ms) to energize and continuously sample brake circuit
 

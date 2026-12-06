@@ -15,6 +15,12 @@ static bool chg = false;
 static bool chg2 = false;
 static uint8_t overspeed_state = 0;
 static uint8_t boot_chime = 0;
+static bool warningsCacheResetPending = false;
+
+void resetWarningsDisplayCache()
+{
+  warningsCacheResetPending = true;
+}
 
 static const char *adcFailCodeStr(uint8_t code)
 {
@@ -44,6 +50,48 @@ void warnings(unsigned long now)
 {
   bool buzzer_state = false;
   static uint8_t priority = 0;
+  static bool chargeDiagDrawn = false;
+  static char lastChargeDiagStr[32] = "";
+  static uint8_t lastChargeDiagColor = 0;
+  static bool phoneKeyWarningDrawn = false;
+  static bool vac_leak_drawn = false;
+  static bool air_filter_drawn = false;
+  static bool idle_sw_drawn = false;
+  static bool fuel_diag_drawn = false;
+  static bool starter_alert_drawn = false;
+  static bool ecoStopDrawn = false;
+  static bool valetBadgeDrawn = false;
+  static bool sleep6hBadgeDrawn = false;
+
+  if (warningsCacheResetPending)
+  {
+    warningsCacheResetPending = false;
+    fuel = false;
+    cool = false;
+    speed_on = true;
+    oil = false;
+    hot = false;
+    conn_on = true;
+    inj_on = true;
+    chg = false;
+    chg2 = false;
+    chargeDiagDrawn = false;
+    lastChargeDiagStr[0] = '\0';
+    lastChargeDiagColor = 0;
+    phoneKeyWarningDrawn = false;
+    vac_leak_drawn = false;
+    air_filter_drawn = false;
+    idle_sw_drawn = false;
+    fuel_diag_drawn = false;
+    starter_alert_drawn = false;
+    ecoStopDrawn = false;
+    valetBadgeDrawn = false;
+    sleep6hBadgeDrawn = false;
+    fuel_run = true;
+    cool_run = true;
+    oil_on = true;
+    temp_on = true;
+  }
   //------------------------------------------
   if (fuel_level_valid && percent <= LOW_FUEL_LEVEL && lowBlinkState && fuel_run)
   {
@@ -271,9 +319,6 @@ void warnings(unsigned long now)
   static uint32_t lastChargeDiagSeq = 0;
   static ChargeDiagInfo shownChargeDiag = {};
   static unsigned long chargeDiagHoldUntilMs = 0;
-  static bool chargeDiagDrawn = false;
-  static char lastChargeDiagStr[32] = "";
-  static uint8_t lastChargeDiagColor = 0;
 
   if (chargeDiagSnap.seq != lastChargeDiagSeq)
   {
@@ -365,7 +410,6 @@ void warnings(unsigned long now)
   }
 
   // -------- Phone Key Detection Warning --------//
-  static bool phoneKeyWarningDrawn = false;
   if (!isPhoneAuthorized())
   {
     if (lowBlinkState)
@@ -391,7 +435,6 @@ void warnings(unsigned long now)
   // Triggers if manifold vacuum at warm idle remains consistently < 5.0 psi for 5 continuous seconds
   static unsigned long vac_leak_start_ms = 0;
   static bool vac_leak_active = false;
-  static bool vac_leak_drawn = false;
 
   unsigned long lastVacTime = lastVacPacketTime;
   bool vac_valid = frontMcuPowered &&
@@ -464,7 +507,6 @@ void warnings(unsigned long now)
   // Triggers if manifold vacuum at high RPM under wide-open throttle (high inj duty) stays >= 1.8 psi
   static unsigned long air_filter_detect_start_ms = 0;
   static unsigned long air_filter_alert_until_ms = 0;
-  static bool air_filter_drawn = false;
 
   bool high_load_wot = (MAP_SENSOR_ENABLED &&
                         currentState == STATE_RUNNING &&
@@ -533,7 +575,6 @@ void warnings(unsigned long now)
   // Without the switch closing, DFCO fuel-cut is silently disabled on every deceleration!
   static unsigned long idle_sw_fault_start_ms = 0;
   static bool idle_sw_fault_active = false;
-  static bool idle_sw_drawn = false;
 
   bool idle_sw_conditions = (MAP_SENSOR_ENABLED &&
                              currentState == STATE_RUNNING &&
@@ -601,7 +642,6 @@ void warnings(unsigned long now)
   static unsigned long fuel_diag_rich_start_ms = 0;
   static unsigned long fuel_diag_lean_start_ms = 0;
   static uint8_t fuel_diag_fault = 0; // 0 = OK, 1 = Rich (FPR leak), 2 = Lean (Fuel pump / filter)
-  static bool fuel_diag_drawn = false;
 
   bool fuel_diag_conditions = (currentState == STATE_RUNNING &&
                                frontMcuLive &&
@@ -693,7 +733,6 @@ void warnings(unsigned long now)
   }
 
   // -------- Starter Motor Degradation Warning --------//
-  static bool starter_alert_drawn = false;
   if (activeStarterAlert != STARTER_OK && (int32_t)(now - starterAlertUntilMs) >= 0)
   {
     activeStarterAlert = STARTER_OK;
@@ -751,7 +790,6 @@ void warnings(unsigned long now)
   }
 
   // -------- Auto Start-Stop Active Indicator --------//
-  static bool ecoStopDrawn = false;
   if (currentState == STATE_AUTO_STOP)
   {
     if (!ecoStopDrawn)
@@ -766,6 +804,42 @@ void warnings(unsigned long now)
   {
     tv.fillRect(WARNING_X + 35, WARNING_Y + 60, 90, 8, 0x00);
     ecoStopDrawn = false;
+  }
+
+  // -------- Valet Mode & Extended 6H Sleep HUD Badges --------//
+  if (setting_valet_mode)
+  {
+    if (!valetBadgeDrawn)
+    {
+      tv.fillRect(194, 52, 34, 11, 0xFC);
+      tv.setCursor(196, 54);
+      tv.setTextColor(0x00);
+      tv.setTextSize(1);
+      tv.print("VALET");
+      valetBadgeDrawn = true;
+    }
+  }
+  else if (valetBadgeDrawn)
+  {
+    tv.fillRect(194, 52, 34, 11, 0x00);
+    valetBadgeDrawn = false;
+  }
+
+  if (extendedSleepActive)
+  {
+    if (!sleep6hBadgeDrawn)
+    {
+      tv.setCursor(196, 66);
+      tv.setTextColor(0x1F, 0x00);
+      tv.setTextSize(1);
+      tv.print("SLP 6H");
+      sleep6hBadgeDrawn = true;
+    }
+  }
+  else if (sleep6hBadgeDrawn)
+  {
+    tv.fillRect(196, 66, 38, 8, 0x00);
+    sleep6hBadgeDrawn = false;
   }
 
   // -------- ECO Open-Loop Enrichment Pulsing Warning Beep --------//

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include <esp_system.h>
 
 class ESP_8_BIT_GFX;
 class Adafruit_ADS1115;
@@ -12,6 +13,11 @@ extern portMUX_TYPE dataMux;
 extern RTC_DATA_ATTR SystemState currentState;
 extern volatile bool phoneAuthorized;
 extern RTC_DATA_ATTR bool phoneAuthBypassed;
+extern RTC_DATA_ATTR bool setting_auto_lock;
+extern RTC_DATA_ATTR bool setting_valet_mode;
+extern RTC_DATA_ATTR bool setting_auto_stop;
+extern bool extendedSleepActive;
+extern esp_reset_reason_t bootResetReason;
 
 // Crash-recovery marker: RTC_DATA_ATTR is re-initialized by the bootloader on every
 // reset except deep-sleep wake, so a panic/WDT/brownout reset would lose currentState.

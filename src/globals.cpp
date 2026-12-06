@@ -13,6 +13,11 @@ portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
 RTC_DATA_ATTR SystemState currentState = STATE_SLEEP;
 volatile bool phoneAuthorized = false;
 RTC_DATA_ATTR bool phoneAuthBypassed = false;
+RTC_DATA_ATTR bool setting_auto_lock = true;
+RTC_DATA_ATTR bool setting_valet_mode = false;
+RTC_DATA_ATTR bool setting_auto_stop = AUTO_STOP_ENABLED;
+bool extendedSleepActive = false;
+esp_reset_reason_t bootResetReason = ESP_RST_UNKNOWN;
 RTC_NOINIT_ATTR uint32_t rtc_run_marker;     // Intentionally uninitialized (see globals.h)
 RTC_NOINIT_ATTR uint32_t rtc_run_marker_inv; // Bitwise complement for validation
 
