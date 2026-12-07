@@ -20,6 +20,13 @@ void teardownBLESecurity();
 // Returns true if phone has been authenticated, emergency bypass is active, or Valet mode is enabled
 bool isPhoneAuthorized();
 
+// Returns true only if the owner's phone or emergency bypass authenticated this session (excludes Valet mode)
+bool isOwnerAuthenticated();
+
+// Start/stop scan-only passive owner detection while the menu is open in Valet mode
+void startOwnerPassiveScanForValet();
+void stopOwnerPassiveScanForValet();
+
 // Emergency bypass control (undisclosed central unlock sequence)
 void setPhoneAuthBypass(bool bypass);
 

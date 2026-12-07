@@ -78,9 +78,9 @@
 // and vacuum-dependent intake/fuel diagnostics.
 #define MAP_SENSOR_ENABLED true
 
-extern RTC_DATA_ATTR float baro_psi;
-inline bool isBaroValid() {
-  return (baro_psi >= 8.0f && baro_psi <= 16.5f);
+extern RTC_DATA_ATTR volatile float baro_psi;
+inline bool isBaroValid(float b = baro_psi) {
+  return (b >= 8.0f && b <= 16.5f);
 }
 
 // --- Load-Aware Alternator De-Excitation (Vacuum Threshold) ---
@@ -91,6 +91,7 @@ inline bool isBaroValid() {
 #define REGULATOR_LOAD_CUTOFF_VAC_PSI   3.0f // Manifold vacuum < 3.0 psi: engage high-load reduction
 #define REGULATOR_LOAD_REENGAGE_VAC_PSI 3.5f // Manifold vacuum >= 3.5 psi: re-engage normal charging (0.5 psi hysteresis)
 #define REGULATOR_V_CUTOFF_FLOOR 12.60f      // Safety floor: abort load reduction if battery drops below 12.60V
+#define REGULATOR_V_CUTOFF_RESUME 12.85f     // Hysteresis ceiling: require >= 12.85V to engage load reduction
 #define REGULATOR_LOAD_MIN_TEMP_C 60         // Minimum coolant temp (°C) before allowing load-based alternator de-excitation
 #define REGULATOR_I_LIMIT_AC_LOAD 0.0f       // Battery charge current ceiling (A) under high load when A/C is ON (0A = supply loads, no battery charge/drain)
 
@@ -238,17 +239,17 @@ struct ChargeDiagInfo
 #define ECO_BEEP_ON_MS               120      // Pulsing beep ON duration while ECO buzzer is active (ms)
 #define ECO_BEEP_OFF_MS              480      // Pulsing beep OFF duration while ECO buzzer is active (ms)
 
-inline float getEcoWarningVacPsi() {
-  return baro_psi * (1.0f - LOAD_RATIO_ECO_WARNING);
+inline float getEcoWarningVacPsi(float b = baro_psi) {
+  return b * (1.0f - LOAD_RATIO_ECO_WARNING);
 }
-inline float getEcoClearVacPsi() {
-  return baro_psi * (1.0f - LOAD_RATIO_ECO_CLEAR);
+inline float getEcoClearVacPsi(float b = baro_psi) {
+  return b * (1.0f - LOAD_RATIO_ECO_CLEAR);
 }
-inline float getEcoEnrichMinMapPsi() {
-  return baro_psi * ECO_ENRICH_MIN_LOAD_RATIO;
+inline float getEcoEnrichMinMapPsi(float b = baro_psi) {
+  return b * ECO_ENRICH_MIN_LOAD_RATIO;
 }
-inline float getEcoEnrichClearMapPsi() {
-  return baro_psi * ECO_ENRICH_CLEAR_LOAD_RATIO;
+inline float getEcoEnrichClearMapPsi(float b = baro_psi) {
+  return b * ECO_ENRICH_CLEAR_LOAD_RATIO;
 }
 
 // --- Vacuum Leak Warning Configuration ---
@@ -260,11 +261,11 @@ inline float getEcoEnrichClearMapPsi() {
 #define LOAD_RATIO_VAC_LEAK_CLEAR  0.30f // Recovery threshold: vacuum >= 30% of baro (~4.4 psi at sea level)
 #define VAC_LEAK_PERSIST_MS 15000UL   // 15 seconds continuous low vacuum to trigger warning
 
-inline float getVacLeakThreshPsi() {
-  return baro_psi * LOAD_RATIO_VAC_LEAK_THRESH;
+inline float getVacLeakThreshPsi(float b = baro_psi) {
+  return b * LOAD_RATIO_VAC_LEAK_THRESH;
 }
-inline float getVacLeakClearPsi() {
-  return baro_psi * LOAD_RATIO_VAC_LEAK_CLEAR;
+inline float getVacLeakClearPsi(float b = baro_psi) {
+  return b * LOAD_RATIO_VAC_LEAK_CLEAR;
 }
 
 // --- Air Filter Restriction Diagnostic Configuration ---
@@ -275,16 +276,16 @@ inline float getVacLeakClearPsi() {
 #define AIR_FILTER_ALERT_HOLD_MS 15000UL       // Display warning for 15s so driver safely views it after the pull
 #define AIR_FILTER_MIN_TEMP_C 60               // Minimum coolant temp (°C) before evaluating air filter restriction
 
-inline float getAirFilterChokeVacPsi() {
-  return baro_psi * LOAD_RATIO_AIR_FILTER_CHOKE;
+inline float getAirFilterChokeVacPsi(float b = baro_psi) {
+  return b * LOAD_RATIO_AIR_FILTER_CHOKE;
 }
 
 // --- Idle Switch Misadjustment / Cable Stretch Diagnostic Configuration ---
 #define LOAD_RATIO_IDLE_CONFIRM_VAC 0.40f      // Vacuum >= 40% of baro (~5.9 psi at sea level) confirms closed throttle
 #define IDLE_SW_FAULT_PERSIST_MS 4000UL        // 4 seconds continuous idle with open switch triggers warning
 
-inline float getIdleConfirmVacPsi() {
-  return baro_psi * LOAD_RATIO_IDLE_CONFIRM_VAC;
+inline float getIdleConfirmVacPsi(float b = baro_psi) {
+  return b * LOAD_RATIO_IDLE_CONFIRM_VAC;
 }
 
 // --- Bidirectional Fuel System Diagnostic Configuration ---

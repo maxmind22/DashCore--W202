@@ -178,15 +178,19 @@ void setup()
   startCanRxTask();       // Install TWAI & drain CAN RX on Core 0 (zero video V-Sync lag)
 
   // Configure FreeRTOS task for regulator loop instead of hardware timer
+  TaskHandle_t regHandle = nullptr;
   xTaskCreatePinnedToCore(
       regulatorTask,   // Task function
       "RegulatorTask", // Name of task
       8192,            // Stack size of task
       nullptr,         // Parameter of the task
       configMAX_PRIORITIES -
-          2,                // Priority: high but not max, to avoid starving idle task
-      &regulatorTaskHandle, // Task handle
-      0);                   // Pin to Core 0 (Isolate from UI on Core 1)
+          2,          // Priority: high but not max, to avoid starving idle task
+      &regHandle,     // Task handle
+      0);             // Pin to Core 0 (Isolate from UI on Core 1)
+  portENTER_CRITICAL(&dataMux);
+  regulatorTaskHandle = regHandle;
+  portEXIT_CRITICAL(&dataMux);
 }
 
 // ===================== main loop ======================//
@@ -225,14 +229,14 @@ void loop()
     {
       if (resetLabelDrawn)
       {
-        tv.fillRect(5, 70, 6 * 12, 8, 0x00);
+        tv.fillRect(182, 78, 6 * 12, 8, 0x00);
         resetLabelDrawn = false;
       }
       abnormalResetLabel = nullptr;
     }
     else if (!resetLabelDrawn)
     {
-      tv.setCursor(5, 70);
+      tv.setCursor(182, 78);
       tv.setTextColor(0xE0, 0x00);
       tv.print(abnormalResetLabel);
       resetLabelDrawn = true;
@@ -332,25 +336,45 @@ void loop()
   //==============================================//
   // CAN frames (0x02 @ 50Hz, 0x05 @ 50Hz, 0x04 @ 20Hz, 0x06 @ 10Hz) are drained continuously on Core 0 by CanRxTask.
   // Front MCU is only powered in POS2 (IGN) and driving states; force 0 km/h when unpowered or timed out.
+  static bool spdFilterSynced = false;
+  static int16_t spdFilterPrev = 0;
+  portENTER_CRITICAL(&dataMux);
+  unsigned long snap_last_fast = lastFastPacketTime;
+  uint16_t snap_spd_t = spd_t;
+  portEXIT_CRITICAL(&dataMux);
+
   bool frontMcuSpeedValid = isCanActiveState(currentState) &&
-                            isCanPacketFresh(now, lastFastPacketTime, FRONT_MCU_CAN_TIMEOUT_MS);
-  int16_t spd_in = frontMcuSpeedValid ? (int16_t)constrain((int)spd_t, 0, 220) : 0;
+                            isCanPacketFresh(now, snap_last_fast, FRONT_MCU_CAN_TIMEOUT_MS);
+  int16_t spd_in = frontMcuSpeedValid ? (int16_t)constrain((int)snap_spd_t, 0, 220) : 0;
 
   // --------------- filter SPD ----------------
-  if (lastTime == 0 || !frontMcuSpeedValid)
+  if (!frontMcuSpeedValid)
+  {
+    spd = 0;
+    spdFilterSynced = false;
+    goodSamples2 = 0;
+    badSamples2 = 0;
+    last_spd_correction = now;
+  }
+  else if (!spdFilterSynced || lastTime == 0)
   {
     spd = spd_in;
+    spdFilterPrev = spd;
+    spdFilterSynced = true;
+    goodSamples2 = 0;
+    badSamples2 = 0;
+    last_spd_correction = now;
   }
   else
   {
-    if (abs(spd_in - last_spd) <= 10)
+    if (abs(spd_in - spdFilterPrev) <= 10)
     { // sample accepted
       spd = spd_in;
       goodSamples2++;
     }
     else
     {
-      spd = last_spd; // sample rejected, set it to previous good value
+      spd = spdFilterPrev; // sample rejected, set it to previous good value
       badSamples2++;
     }
     if (now - last_spd_correction >= 5000)
@@ -363,6 +387,7 @@ void loop()
       badSamples2 = 0;
       last_spd_correction = now;
     }
+    spdFilterPrev = spd;
   }
 
   // `temp_out` is converted from `raw2` directly inside CanRxTask on Core 0 upon 0x06 arrival,
@@ -509,6 +534,7 @@ void loop()
   float local_vac = vacuum_psi;
   float local_baro = baro_psi;
   bool local_map_fault = map_sensor_fault;
+  unsigned long local_last_fast = lastFastPacketTime;
   unsigned long local_last_vac = lastVacPacketTime;
   unsigned long local_last_env = lastEnvPacketTime;
   unsigned long local_last_inj = lastInjPacketTime;
@@ -521,10 +547,10 @@ void loop()
   bool local_cl_learned = cl_baseline_learned;
   portEXIT_CRITICAL(&dataMux);
 
-  bool local_baro_valid = (local_baro >= 8.0f && local_baro <= 16.5f);
+  bool local_baro_valid = isBaroValid(local_baro);
   bool vac_valid = isCanActiveState(currentState) &&
                    (local_last_vac != 0) &&
-                   isCanPacketFresh(now, local_last_vac, FRONT_MCU_TIMEOUT_MS) &&
+                   isCanPacketFresh(now, local_last_vac, FRONT_MCU_CAN_TIMEOUT_MS) &&
                    !local_map_fault && local_baro_valid;
 
   // Vacuum PSI readout: constantly visible, shows "VAC: --- " if disconnected or invalid
@@ -558,10 +584,10 @@ void loop()
   static unsigned long eco_flash_timer_ms = 0;
   static bool eco_flash_state = false;
 
-  float eff_eco_thresh = getEcoWarningVacPsi();
-  float eff_eco_clear = getEcoClearVacPsi();
-  float enrich_min_map_psi = getEcoEnrichMinMapPsi();
-  float enrich_clear_map_psi = getEcoEnrichClearMapPsi();
+  float eff_eco_thresh = getEcoWarningVacPsi(local_baro);
+  float eff_eco_clear = getEcoClearVacPsi(local_baro);
+  float enrich_min_map_psi = getEcoEnrichMinMapPsi(local_baro);
+  float enrich_clear_map_psi = getEcoEnrichClearMapPsi(local_baro);
   float live_map_psi = local_baro - local_vac;
   float enrich_ratio = (local_cl_base >= CL_INJ_US_PER_PSI_MIN)
                            ? (local_live_ratio / local_cl_base)
@@ -656,19 +682,31 @@ void loop()
   static unsigned long startedRunningTime = 0;
   static bool was_cranking_amps_drawn = false;
 
-  static float resting_voltage = 12.6f;
-  static float v_rest_frozen = 12.6f;
+  static float resting_voltage = 13.2f;
+  static bool resting_voltage_init = false;
+  static float v_rest_frozen = 13.2f;
+  static float v_at_peak_current = 0.0f;
+  static unsigned long crankStartMs = 0;
   static float crank_r_sum = 0.0f;
   static int crank_r_count = 0;
 
-  // Track resting voltage prior to cranking when current load is low
+  // Track resting voltage prior to cranking once the ADC task is producing real samples
   if (currentState != STATE_CRANKING && currentState != STATE_RUNNING)
   {
-    if (abs(local_current_A_filtered) < 15.0f &&
+    if (last_regulator_heartbeat != 0 &&
+        abs(local_current_A_filtered) < 15.0f &&
         local_voltage_filtered > 10.0f)
     {
-      resting_voltage =
-          0.05f * local_voltage_filtered + 0.95f * resting_voltage;
+      if (!resting_voltage_init)
+      {
+        resting_voltage = local_voltage_filtered;
+        resting_voltage_init = true;
+      }
+      else
+      {
+        resting_voltage =
+            0.05f * local_voltage_filtered + 0.95f * resting_voltage;
+      }
     }
   }
 
@@ -676,7 +714,9 @@ void loop()
   {
     peak_crank_current = 0.0f;
     v_rest_frozen =
-        (resting_voltage >= 10.0f) ? resting_voltage : local_voltage_filtered;
+        resting_voltage_init ? resting_voltage : local_voltage_filtered;
+    v_at_peak_current = local_voltage_filtered;
+    crankStartMs = now;
     crank_r_sum = 0.0f;
     crank_r_count = 0;
   }
@@ -685,11 +725,12 @@ void loop()
     if (local_current_A_filtered < peak_crank_current)
     {
       peak_crank_current = local_current_A_filtered;
+      v_at_peak_current = local_voltage_filtered;
     }
 
-    // Accumulate internal resistance samples during heavy discharge (> 30A)
+    // Accumulate internal resistance samples during heavy steady discharge (> 30A, past 100ms inrush EMA skew)
     float discharge_current = -local_current_A_filtered;
-    if (discharge_current > 30.0f)
+    if ((now - crankStartMs >= 100UL) && discharge_current > 30.0f)
     {
       float v_drop = v_rest_frozen - local_voltage_filtered;
       if (v_drop > 0.05f)
@@ -706,7 +747,7 @@ void loop()
 
   if (currentState == STATE_RUNNING && lastStateDisplay == STATE_CRANKING)
   {
-    startedRunningTime = now;
+    startedRunningTime = (now != 0) ? now : 1;
 
     // Calculate this crank event's average internal resistance
     float r_event = 0.0f;
@@ -716,7 +757,7 @@ void loop()
     }
     else if (peak_crank_current < -30.0f)
     {
-      float v_drop = v_rest_frozen - local_voltage_filtered;
+      float v_drop = v_rest_frozen - v_at_peak_current;
       if (v_drop > 0.05f)
       {
         r_event = (v_drop / (-peak_crank_current)) * 1000.0f;
@@ -726,7 +767,8 @@ void loop()
     // Compound over time using Exponential Moving Average across crank events
     if (r_event >= 0.5f && r_event <= 100.0f)
     {
-      if (compounded_r_int < 0.5f || isnan(compounded_r_int))
+      if (compounded_r_int < 0.5f || isnan(compounded_r_int) ||
+          isinf(compounded_r_int) || compounded_r_int > 100.0f)
       {
         compounded_r_int = r_event;
       }
@@ -796,9 +838,7 @@ void loop()
   }
   else if (!menuOpen && was_cranking_amps_drawn)
   {
-    tv.setCursor(5, 70);
-    tv.setTextColor(0xFF, 0x00);
-    tv.print("                   "); // Erase with spaces
+    tv.fillRect(5, 70, 96, 8, 0x00);
     was_cranking_amps_drawn = false;
   }
 
@@ -981,9 +1021,13 @@ void loop()
       inst_val = (fuel_consumed_liters / elapsed_sec) * 3600.0f;
 
       // Learn steady warm-idle consumption (skip 5s after start to exclude after-start enrichment)
-      if (currentState == STATE_RUNNING && injector_state == 0 &&
-          th_switch_state == 1 && temp_out >= AUTO_STOP_MIN_TEMP_C &&
-          rpm >= VAC_LEAK_MIN_RPM && rpm <= VAC_LEAK_MAX_RPM &&
+      if (currentState == STATE_RUNNING &&
+          isCanPacketFresh(now, local_last_fast, FRONT_MCU_CAN_TIMEOUT_MS) &&
+          isCanPacketFresh(now, local_last_env, FRONT_MCU_TIMEOUT_MS) &&
+          isCanPacketFresh(now, local_last_inj, FRONT_MCU_CAN_TIMEOUT_MS) &&
+          local_inj == 0 && local_th == 1 &&
+          local_temp >= AUTO_STOP_MIN_TEMP_C &&
+          local_rpm >= VAC_LEAK_MIN_RPM && local_rpm <= VAC_LEAK_MAX_RPM &&
           (lastEngineStartTime == 0 || (now - lastEngineStartTime >= 5000UL)) &&
           inst_val >= 0.3f && inst_val <= 3.0f)
       {
@@ -991,15 +1035,17 @@ void loop()
       }
     }
 
-    // Calculate current drive (session) average consumption in L/100km
+    // Calculate current drive (session) average consumption in L/100km (clamped to 99.9 to prevent overflow)
     float avg_l_100km = (session_distance_km > 0.001)
                             ? (float)((session_fuel_liters / session_distance_km) * 100.0)
                             : 0.0f;
+    if (avg_l_100km > 99.9f)
+      avg_l_100km = 99.9f;
 
     last_inst_val = inst_val;
     last_is_moving = is_moving;
     last_avg_l_100km = avg_l_100km;
-    lastTime = now;
+    lastTime = (now != 0) ? now : 1;
   }
 
   static int last_temp_disp = -1;
@@ -1049,13 +1095,13 @@ void loop()
 
     //--------------------------------------------------------------------------
     bool temp_valid = isCanActiveState(currentState) &&
-                      isCanPacketFresh(now, lastEnvPacketTime, FRONT_MCU_TIMEOUT_MS);
-    int effective_temp = temp_valid ? temp_out : 40;
+                      isCanPacketFresh(now, local_last_env, FRONT_MCU_TIMEOUT_MS);
+    int effective_temp = temp_valid ? local_temp : 40;
     int16_t fill2 = (int16_t)map(effective_temp, 40, 120, 0, TEMP_HEIGHT); // ----------for temp gauge
     int tick_y = 0;
     fill2 = constrain(fill2, 0, TEMP_HEIGHT);
     int16_t t = TEMP_HEIGHT + TEMP_Y - fill2;
-    int disp_key = temp_valid ? temp_out : -2; // -2 = "---" while Front MCU is unpowered/offline
+    int disp_key = temp_valid ? local_temp : -2; // -2 = "---" while Front MCU is unpowered/offline
     if (last_t != t || last_temp_disp != disp_key || last_t == -1)
     {
       if (last_t >= 0)
@@ -1080,12 +1126,12 @@ void loop()
 
       // Display digital temperature readout on top of temp gauge ("---" when Front MCU unpowered)
       tv.setCursor(TEMP_X - 8, TEMP_Y - 10);
-      uint8_t temp_color = (temp_valid && temp_out >= OVERHEAT_TEMP_C) ? 0xE0 : 0xFF;
+      uint8_t temp_color = (temp_valid && local_temp >= OVERHEAT_TEMP_C) ? 0xE0 : 0xFF;
       tv.setTextColor(temp_color, 0x00);
       char bufTemp[4];
       if (temp_valid)
       {
-        snprintf(bufTemp, sizeof(bufTemp), "%3d", temp_out);
+        snprintf(bufTemp, sizeof(bufTemp), "%3d", local_temp);
       }
       else
       {
@@ -1138,14 +1184,24 @@ void loop()
     tv.print(bufUsed);
 
     char bufSaved[16];
-    if (total_fuel_saved_liters < 1.0f)
+    if (total_fuel_saved_liters < 1.0)
     {
       snprintf(bufSaved, sizeof(bufSaved), "SAVED:%5.3f L",
                total_fuel_saved_liters);
     }
-    else
+    else if (total_fuel_saved_liters < 100.0)
     {
       snprintf(bufSaved, sizeof(bufSaved), "SAVED:%5.2f L",
+               total_fuel_saved_liters);
+    }
+    else if (total_fuel_saved_liters < 1000.0)
+    {
+      snprintf(bufSaved, sizeof(bufSaved), "SAVED:%5.1f L",
+               total_fuel_saved_liters);
+    }
+    else
+    {
+      snprintf(bufSaved, sizeof(bufSaved), "SAVED:%5.0f L",
                total_fuel_saved_liters);
     }
     tv.fillRect(FUEL_X + FUEL_WIDTH + 130, FUEL_Y, 80, 8, 0x00); // Clear previous SAVED readout

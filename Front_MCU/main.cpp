@@ -53,6 +53,8 @@ unsigned long lastMapReadTime = 0;
 #define REGULATOR_FAIL_THRESHOLD 3
 
 // --- Fan Control (Calibrated for 2.3kΩ pull-down: 90°C = 841 ADC, 93°C = 856 ADC, 96°C = 871 ADC, 100°C = 891 ADC) ---
+#define TEMP_FAULT_MIN_ADC 15  // Broken wire / ground short
+#define TEMP_FAULT_MAX_ADC 1015 // 5V short / disconnected pull-down
 #define FAN_TEMP_MIN_ADC 856 // Turn on at 93°C (gentle ~18% speed)
 #define FAN_TEMP_HYST_ADC 15 // Turn off below 841 (90°C, 3°C hysteresis to prevent short-cycling)
 #define FAN_TEMP_MAX_ADC 871 // Full 100% fan speed at 96°C (target temp; aggressive since fan struggles to keep up)
@@ -81,6 +83,7 @@ unsigned long last_check = 0;
 uint8_t regulator_fail_count = 0;
 
 // Variables shared with ISR MUST be volatile
+volatile bool rpm_have_prev_edge = false;
 volatile uint32_t lastTime = 0;
 volatile uint32_t period = 0;
 volatile uint32_t spd_last_edge_us = 0; // micros() timestamp of the latest speed pulse edge
@@ -90,6 +93,7 @@ volatile uint32_t total_inj_time_us = 0;
 volatile uint16_t total_inj_pulses = 0;
 volatile uint16_t inj_start_ticks = 0;
 volatile uint16_t inj_end_ticks = 0;
+volatile uint16_t inj_pulse_seq = 0;
 volatile bool inj_just_ended = false;
 volatile bool inj_active = false;
 
@@ -100,7 +104,9 @@ bool injDisable = false;
 bool eco_inj_cut_cmd = false;
 bool eco_inj_cut_active = false;
 bool fan_active = false;
+bool temp_sensor_fault = false;
 uint8_t fan_duty = 0;
+static uint8_t can_tx_fail_count = 0;
 
 float temp_avg = 0.0f;    // Float for EMA temp
 float acState_avg = 0.0f; // Float for EMA AC
@@ -120,8 +126,12 @@ MCP2515 mcp2515(10, 8000000);
 void rpmISR()
 {
   uint32_t now = micros();
-  period = now - lastTime;
+  if (rpm_have_prev_edge)
+  {
+    period = now - lastTime;
+  }
   lastTime = now;
+  rpm_have_prev_edge = true;
 }
 
 void spdISR()
@@ -143,6 +153,7 @@ ISR(PCINT2_vect)
     {
       inj_start_ticks = inj_now_ticks;
       inj_active = true;
+      inj_pulse_seq++;
     }
   }
   else // Injector closed
@@ -150,16 +161,71 @@ ISR(PCINT2_vect)
     if (inj_active)
     {
       uint16_t pulse_ticks = inj_now_ticks - inj_start_ticks;
+      inj_active = false;
       if (pulse_ticks >= 400) // Glitch filter: ignore inductive spikes < 200us (400 * 0.5us)
       {
         uint32_t pulse_width = pulse_ticks >> 1; // Convert 0.5us ticks (Prescaler 8) to us
         total_inj_time_us += pulse_width;
         total_inj_pulses++;
+        inj_end_ticks = inj_now_ticks;
+        inj_just_ended = true;
       }
-      inj_active = false;
-      inj_end_ticks = inj_now_ticks;
-      inj_just_ended = true;
     }
+  }
+}
+
+static uint8_t mcpReadReg(uint8_t reg)
+{
+  SPI.beginTransaction(SPISettings(8000000, MSBFIRST, SPI_MODE0));
+  digitalWriteFast(10, LOW);
+  SPI.transfer(0x03); // MCP2515 READ instruction
+  SPI.transfer(reg);
+  uint8_t val = SPI.transfer(0x00);
+  digitalWriteFast(10, HIGH);
+  SPI.endTransaction();
+  return val;
+}
+
+static bool mcpSetNormalOneShotMode()
+{
+  // autowp-mcp2515 setNormalOneShotMode() checks (CANSTAT & 0xE0) == 0x08 which never matches
+  // because OSM is bit 3 of CANCTRL while CANSTAT[7:5] reports 0x00 in Normal mode.
+  SPI.beginTransaction(SPISettings(8000000, MSBFIRST, SPI_MODE0));
+  digitalWriteFast(10, LOW);
+  SPI.transfer(0x05); // MCP2515 BITMOD instruction
+  SPI.transfer(0x0F); // CANCTRL
+  SPI.transfer(0xE8); // REQOP[7:5] | OSM[3]
+  SPI.transfer(0x08); // Normal mode (0x00) + One-Shot Mode (0x08)
+  digitalWriteFast(10, HIGH);
+  SPI.endTransaction();
+
+  unsigned long start = millis();
+  while (millis() - start < 10UL)
+  {
+    if ((mcpReadReg(0x0E) & 0xE0) == 0x00) // CANSTAT OPMOD == Normal
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void mcpInitCan()
+{
+  mcp2515.reset();
+  mcp2515.setBitrate(CAN_500KBPS, MCP_8MHZ);
+  mcpSetNormalOneShotMode();
+}
+
+static void mcpSendChecked(const struct can_frame *frame)
+{
+  if (mcp2515.sendMessage(frame) == MCP2515::ERROR_OK)
+  {
+    can_tx_fail_count = 0;
+  }
+  else if (can_tx_fail_count < 255)
+  {
+    can_tx_fail_count++;
   }
 }
 
@@ -167,22 +233,20 @@ ISR(PCINT2_vect)
 void checkCanErrors(unsigned long now)
 {
   uint8_t errFlags = mcp2515.getErrorFlags();
-  if (errFlags != 0)
+  if (errFlags & (MCP2515::EFLG_RX0OVR | MCP2515::EFLG_RX1OVR))
   {
-    // Clear overflow flags in EFLG without wiping CANINTF unread interrupt flags
-    if (errFlags & (MCP2515::EFLG_RX0OVR | MCP2515::EFLG_RX1OVR))
-    {
-      mcp2515.clearRXnOVRFlags();
-    }
-    // Only reset the chip on fatal Bus-Off (TXBO) with 1000ms cooldown to avoid reset thrashing / CPU starvation
-    static unsigned long lastResetAttempt = 0;
-    if ((errFlags & MCP2515::EFLG_TXBO) && (now - lastResetAttempt >= 1000))
-    {
-      mcp2515.reset();
-      mcp2515.setBitrate(CAN_500KBPS, MCP_8MHZ);
-      mcp2515.setNormalOneShotMode();
-      lastResetAttempt = now;
-    }
+    mcp2515.clearRXnOVRFlags();
+  }
+  bool busOff = (errFlags & MCP2515::EFLG_TXBO) != 0;
+  bool notNormal = ((mcpReadReg(0x0E) & 0xE0) != 0x00);
+  bool txJammed = (can_tx_fail_count >= 10);
+
+  static unsigned long lastResetAttempt = 0;
+  if ((busOff || notNormal || txJammed) && (now - lastResetAttempt >= 1000UL))
+  {
+    mcpInitCan();
+    can_tx_fail_count = 0;
+    lastResetAttempt = now;
   }
 }
 
@@ -226,9 +290,7 @@ void setup()
   TCCR1B = _BV(CS11); // Normal mode, Prescaler 8
 
   SPI.begin();
-  mcp2515.reset();
-  mcp2515.setBitrate(CAN_500KBPS, MCP_8MHZ);
-  mcp2515.setNormalOneShotMode();
+  mcpInitCan();
 
   wdt_enable(WDTO_2S);
 }
@@ -239,13 +301,27 @@ void loop()
 
   // Watchdog check for stuck injector active state (evaluated in loop without ISR overhead)
   static unsigned long inj_active_start_ms = 0;
-  if (inj_active)
+  static uint16_t last_inj_seq = 0;
+  noInterrupts();
+  bool snap_inj_active = inj_active;
+  uint16_t snap_inj_seq = inj_pulse_seq;
+  interrupts();
+
+  if (snap_inj_active)
   {
-    if (inj_active_start_ms == 0)
-      inj_active_start_ms = currentMillis;
+    if (inj_active_start_ms == 0 || snap_inj_seq != last_inj_seq)
+    {
+      inj_active_start_ms = (currentMillis != 0) ? currentMillis : 1;
+      last_inj_seq = snap_inj_seq;
+    }
     else if (currentMillis - inj_active_start_ms > MAX_INJ_ACTIVE_MS)
     {
-      inj_active = false;
+      noInterrupts();
+      if (inj_active && inj_pulse_seq == snap_inj_seq)
+      {
+        inj_active = false;
+      }
+      interrupts();
       inj_active_start_ms = 0;
     }
   }
@@ -254,9 +330,49 @@ void loop()
     inj_active_start_ms = 0;
   }
 
+  //=================== Calculate RPM (Every loop, before MAP baro check) ======================//
+  noInterrupts();
+  uint32_t now_us = micros();
+  uint32_t p = period;
+  uint32_t last_rpm_edge = lastTime;
+  bool has_rpm_edge = rpm_have_prev_edge;
+  interrupts();
+
+  if (!has_rpm_edge || p == 0 || (uint32_t)(now_us - last_rpm_edge) > RPM_STALE_TIMEOUT_US)
+  {
+    rpm = 0;
+    if (has_rpm_edge && (uint32_t)(now_us - last_rpm_edge) > RPM_STALE_TIMEOUT_US)
+    {
+      noInterrupts();
+      if (lastTime == last_rpm_edge)
+      {
+        period = 0;
+        rpm_have_prev_edge = false;
+      }
+      interrupts();
+    }
+  }
+  else if (p >= 2500UL)
+  {
+    rpm = (uint16_t)(30000000UL / p); // 60,000,000 / (p * 2 pulses/rev)
+  }
+  // If p < 2500UL (noise glitch > 12,000 RPM), retain previous valid rpm reading
+
   //=================== Read MAP Sensor & Calculate Vacuum (Every 20ms) ===================//
   static bool map_first_read_done = false;
   static bool map_initialized = false;
+  static unsigned long rpm_zero_since_ms = 0;
+  if (rpm == 0)
+  {
+    if (rpm_zero_since_ms == 0)
+    {
+      rpm_zero_since_ms = (currentMillis != 0) ? currentMillis : 1;
+    }
+  }
+  else
+  {
+    rpm_zero_since_ms = 0;
+  }
   if (!map_first_read_done || currentMillis - lastMapReadTime >= MAP_READ_INTERVAL_MS)
   {
     map_first_read_done = true;
@@ -278,8 +394,10 @@ void loop()
         map_adc_avg += (map_raw - map_adc_avg) * MAP_EMA_ALPHA;
       }
 
-      // Atmospheric baseline: when engine is stopped (RPM == 0), manifold pressure is barometric
-      if (rpm == 0 && map_adc_avg >= 500.0f && map_adc_avg <= 950.0f)
+      // Atmospheric baseline: require >= 1s continuous RPM == 0 so transient resets/stalls don't snap live vacuum
+      if (rpm == 0 && rpm_zero_since_ms != 0 &&
+          (currentMillis - rpm_zero_since_ms >= 1000UL) &&
+          map_adc_avg >= 500.0f && map_adc_avg <= 950.0f)
       {
         map_atm_adc = (uint16_t)(map_adc_avg + 0.5f);
         baro_calibrated = true;
@@ -322,32 +440,57 @@ void loop()
     sensor_first_read_done = true;
     float temp_t = analogRead(tempPin);
     static bool temp_initialized = false;
-    if (!temp_initialized)
+    static uint8_t temp_fault_strikes = 0;
+    if (temp_t < TEMP_FAULT_MIN_ADC || temp_t > TEMP_FAULT_MAX_ADC)
     {
-      temp_avg = temp_t;
-      temp_initialized = true;
+      if (temp_fault_strikes < 255)
+      {
+        temp_fault_strikes++;
+      }
+      if (temp_fault_strikes >= 2)
+      {
+        temp_sensor_fault = true;
+      }
     }
     else
     {
-      temp_avg += (temp_t - temp_avg) * 0.0625f;
+      temp_fault_strikes = 0;
+      temp_sensor_fault = false;
+      if (!temp_initialized)
+      {
+        temp_avg = temp_t;
+        temp_initialized = true;
+      }
+      else
+      {
+        temp_avg += (temp_t - temp_avg) * 0.0625f;
+      }
     }
 
-    // Fan temperature control with hysteresis
+    // Fan temperature control with hysteresis & open/short sensor failsafe (100% cooling)
     int dutyCycle_temp = 0;
-    if (fan_active)
+    if (temp_sensor_fault)
     {
-      if (temp_avg < (FAN_TEMP_MIN_ADC - FAN_TEMP_HYST_ADC))
-        fan_active = false;
+      fan_active = true;
+      dutyCycle_temp = FAN_DUTY_MAX;
     }
     else
     {
-      if (temp_avg >= FAN_TEMP_MIN_ADC)
-        fan_active = true;
-    }
-    if (fan_active)
-    {
-      dutyCycle_temp = map((int)temp_avg, FAN_TEMP_MIN_ADC, FAN_TEMP_MAX_ADC, FAN_DUTY_MIN, FAN_DUTY_MAX);
-      dutyCycle_temp = constrain(dutyCycle_temp, FAN_DUTY_MIN, FAN_DUTY_MAX);
+      if (fan_active)
+      {
+        if (temp_avg < (FAN_TEMP_MIN_ADC - FAN_TEMP_HYST_ADC))
+          fan_active = false;
+      }
+      else
+      {
+        if (temp_avg >= FAN_TEMP_MIN_ADC)
+          fan_active = true;
+      }
+      if (fan_active)
+      {
+        dutyCycle_temp = map((int)temp_avg, FAN_TEMP_MIN_ADC, FAN_TEMP_MAX_ADC, FAN_DUTY_MIN, FAN_DUTY_MAX);
+        dutyCycle_temp = constrain(dutyCycle_temp, FAN_DUTY_MIN, FAN_DUTY_MAX);
+      }
     }
 
     // AC fan control
@@ -435,23 +578,6 @@ void loop()
     lastSensorTime = currentMillis;
   }
 
-  //=================== Calculate RPM (Every loop) ======================//
-  noInterrupts();
-  uint32_t now_us = micros();
-  uint32_t p = period;
-  uint32_t last_rpm_edge = lastTime;
-  interrupts();
-
-  if (now_us - last_rpm_edge > RPM_STALE_TIMEOUT_US || p == 0)
-  {
-    rpm = 0;
-  }
-  else if (p >= 2500UL)
-  {
-    rpm = (uint16_t)(30000000UL / p); // 60,000,000 / (p * 2 pulses/rev)
-  }
-  // If p < 2500UL (noise glitch > 12,000 RPM), retain previous valid rpm reading
-
   //=================== Control Injectors (DFCO) =====================//
   int th_Pos = digitalReadFast(th_pin);
   static unsigned long last_inj_check = 0;
@@ -470,7 +596,7 @@ void loop()
     interrupts();
   }
 
-  if (rpm > DFCO_ENGAGE_RPM && spd >= DFCO_MIN_SPEED_KMH && th_Pos == 1 && temp_avg > DFCO_ENGINE_WARM_ADC)
+  if (!temp_sensor_fault && rpm > DFCO_ENGAGE_RPM && spd >= DFCO_MIN_SPEED_KMH && th_Pos == 1 && temp_avg > DFCO_ENGINE_WARM_ADC)
   {
     if (last_inj_check == 0)
       last_inj_check = currentMillis; // Start DFCO engage delay timer
@@ -496,27 +622,35 @@ void loop()
   }
 
   // Deactivation is instant when throttle is opened or RPM drops below hysteresis limit
-  // Require confirmation before disengaging on low RPM to ignore transient tachometer glitches
-  static uint8_t low_rpm_confirm_count = 0;
+  // Require 40 ms continuous low RPM before disengaging to ignore transient tachometer glitches
+  static unsigned long low_rpm_since_ms = 0;
   bool rpm_disengage = false;
   if (rpm < DFCO_DISENGAGE_RPM)
   {
-    if (++low_rpm_confirm_count >= 3)
+    if (low_rpm_since_ms == 0)
+    {
+      low_rpm_since_ms = (currentMillis != 0) ? currentMillis : 1;
+    }
+    else if (currentMillis - low_rpm_since_ms >= 40UL)
     {
       rpm_disengage = true;
     }
   }
   else
   {
-    low_rpm_confirm_count = 0;
+    low_rpm_since_ms = 0;
   }
 
   if ((th_Pos == 0 || rpm_disengage) && injDisable)
   {
     injDisable = false;
-    low_rpm_confirm_count = 0;
-    // Only bring pin LOW if Auto Start-Stop is not actively cutting injectors
-    if (!eco_inj_cut_cmd && !eco_inj_cut_active)
+    low_rpm_since_ms = 0;
+    if (eco_inj_cut_cmd)
+    {
+      // Hand off active injector cut directly so inj_pin never becomes orphaned HIGH
+      eco_inj_cut_active = true;
+    }
+    else if (!eco_inj_cut_active)
     {
       digitalWriteFast(inj_pin, LOW);
     }
@@ -527,11 +661,11 @@ void loop()
   {
     if (!eco_inj_cut_active)
     {
-      // Safe cut: if engine is already stopped (rpm == 0) or in the safe inter-injector window
-      if (!inj_busy && (rpm == 0 || (just_ended && elapsed_ticks < DFCO_INJ_WINDOW_TICKS)))
+      // Safe cut: if pin is already cut by DFCO, engine is stopped (rpm == 0), or in inter-injector window
+      if (injDisable || (!inj_busy && (rpm == 0 || (just_ended && elapsed_ticks < DFCO_INJ_WINDOW_TICKS))))
       {
         noInterrupts();
-        if (!inj_active)
+        if (injDisable || !inj_active)
         { // Re-verify no pulse started since snapshot
           digitalWriteFast(inj_pin, HIGH);
           eco_inj_cut_active = true;
@@ -543,13 +677,10 @@ void loop()
   }
   else
   {
-    if (eco_inj_cut_active)
+    eco_inj_cut_active = false;
+    if (!injDisable)
     {
-      eco_inj_cut_active = false;
-      if (!injDisable)
-      {
-        digitalWriteFast(inj_pin, LOW);
-      }
+      digitalWriteFast(inj_pin, LOW);
     }
   }
 
@@ -618,10 +749,10 @@ void loop()
   }
 
   // Process CAN and auto-recover errors
-  struct can_frame canMsgRx;
+  struct can_frame canMsgRx = {};
   for (uint8_t i = 0; i < 10 && mcp2515.readMessage(&canMsgRx) == MCP2515::ERROR_OK; i++)
   {
-    if (canMsgRx.can_id == 0x03)
+    if (canMsgRx.can_id == 0x03 && canMsgRx.can_dlc >= 2)
     {
       uint8_t alive = canMsgRx.data[0];
       eco_inj_cut_cmd = (canMsgRx.data[1] & 0x01) != 0;
@@ -677,7 +808,7 @@ void loop()
     canMsgTx.data[5] = eco_inj_cut_active ? 1 : 0; // Auto Start-Stop injector cut active (0 or 1)
     canMsgTx.data[6] = th_state ? 1 : 0;           // Throttle idle switch (1 = closed/idle, 0 = open)
     canMsgTx.data[7] = seq_02++;
-    mcp2515.sendMessage(&canMsgTx);
+    mcpSendChecked(&canMsgTx);
 
     lastCan02SendTime = currentMillis;
     lastCanAnyTxTime = currentMillis;
@@ -702,7 +833,7 @@ void loop()
     canMsgTx.data[5] = (map_adc_s >> 8) & 0xFF;    // Filtered MAP ADC high byte (0..1023)
     canMsgTx.data[6] = map_sensor_fault ? 1 : 0;   // MAP sensor fault (0 = OK, 1 = Fault)
     canMsgTx.data[7] = seq_05++;
-    mcp2515.sendMessage(&canMsgTx);
+    mcpSendChecked(&canMsgTx);
 
     lastCan05SendTime = currentMillis;
     lastCanAnyTxTime = currentMillis;
@@ -740,7 +871,7 @@ void loop()
     canMsgTx.data[5] = (inj_pulses_snap >> 8) & 0xFF;
     canMsgTx.data[6] = spd_pulses_snap & 0xFF;
     canMsgTx.data[7] = (spd_pulses_snap >> 8) & 0xFF;
-    mcp2515.sendMessage(&canMsgTx);
+    mcpSendChecked(&canMsgTx);
 
     lastCan04SendTime = currentMillis;
     lastCanAnyTxTime = currentMillis;
@@ -750,7 +881,7 @@ void loop()
   {
     static uint8_t seq_06 = 0;
 
-    uint16_t temp_s = (uint16_t)(temp_avg + 0.5f);
+    uint16_t temp_s = temp_sensor_fault ? 990U : (uint16_t)(temp_avg + 0.5f);
     uint8_t ac_state = (acState_avg >= FAN_AC_MIN_ADC) ? 1 : 0;
 
     // CAN ID 0x06: Thermal & Auxiliary Status (10 Hz, DLC 8) — Fully unpacked
@@ -765,7 +896,7 @@ void loop()
     canMsgTx.data[5] = 0;                    // Reserved
     canMsgTx.data[6] = 0;                    // Reserved
     canMsgTx.data[7] = seq_06++;
-    mcp2515.sendMessage(&canMsgTx);
+    mcpSendChecked(&canMsgTx);
 
     first_06_sent = true;
     lastCan06SendTime = currentMillis;

@@ -10,7 +10,7 @@ extern ESP_8_BIT_GFX tv;
 extern Adafruit_ADS1115 adc;
 extern portMUX_TYPE dataMux;
 
-extern RTC_DATA_ATTR SystemState currentState;
+extern RTC_DATA_ATTR volatile SystemState currentState;
 extern volatile bool phoneAuthorized;
 extern RTC_DATA_ATTR bool phoneAuthBypassed;
 extern RTC_DATA_ATTR bool setting_auto_lock;
@@ -32,7 +32,7 @@ extern volatile bool regulatorTaskRunning;
 
 extern bool ecoInjCutActive;
 extern volatile bool isEcoRestart;
-extern unsigned long lastEngineStartTime;
+extern volatile unsigned long lastEngineStartTime;
 
 extern bool lowBlinkState;
 extern bool lowBlinkState2;
@@ -70,7 +70,7 @@ extern volatile unsigned long lastFastPacketTime;
 extern volatile unsigned long lastEnvPacketTime;
 extern volatile unsigned long lastInjPacketTime;
 extern volatile float vacuum_psi;
-extern RTC_DATA_ATTR float baro_psi;
+extern RTC_DATA_ATTR volatile float baro_psi;
 extern volatile bool map_sensor_fault;
 extern volatile unsigned long lastVacPacketTime;
 extern bool eco_warning_active; // Red ECO text shown (enrichment zone held >= ECO_SHOW_DELAY_MS)
@@ -91,7 +91,7 @@ extern volatile uint8_t th_switch_state;
 
 extern volatile float voltage_filtered;
 extern volatile float current_A_filtered;
-extern TaskHandle_t regulatorTaskHandle;
+extern volatile TaskHandle_t regulatorTaskHandle;
 extern volatile int16_t ads_fuel;
 extern volatile uint8_t charge_state;
 extern ChargeDiagInfo lastChargeDiag;

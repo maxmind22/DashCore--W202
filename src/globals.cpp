@@ -10,7 +10,7 @@ ESP_8_BIT_GFX tv(true, 8);  // NTSC (60Hz, 256x224)
 Adafruit_ADS1115 adc;
 portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
 
-RTC_DATA_ATTR SystemState currentState = STATE_SLEEP;
+RTC_DATA_ATTR volatile SystemState currentState = STATE_SLEEP;
 volatile bool phoneAuthorized = false;
 RTC_DATA_ATTR bool phoneAuthBypassed = false;
 RTC_DATA_ATTR bool setting_auto_lock = true;
@@ -27,7 +27,7 @@ volatile bool regulatorTaskRunning = true;
 
 bool ecoInjCutActive = false;
 volatile bool isEcoRestart = false;
-unsigned long lastEngineStartTime = 0;
+volatile unsigned long lastEngineStartTime = 0;
 
 bool lowBlinkState = false;
 bool lowBlinkState2 = false;
@@ -65,7 +65,7 @@ volatile unsigned long lastFastPacketTime = 0;
 volatile unsigned long lastEnvPacketTime = 0;
 volatile unsigned long lastInjPacketTime = 0;
 volatile float vacuum_psi = 0.0f;
-RTC_DATA_ATTR float baro_psi = 0.0f;
+RTC_DATA_ATTR volatile float baro_psi = 0.0f;
 volatile bool map_sensor_fault = false;
 volatile unsigned long lastVacPacketTime = 0;
 bool eco_warning_active = false;
@@ -86,7 +86,7 @@ volatile uint8_t th_switch_state = 1;
 
 volatile float voltage_filtered = 13.6f;
 volatile float current_A_filtered = 0.0f;
-TaskHandle_t regulatorTaskHandle = nullptr;
+volatile TaskHandle_t regulatorTaskHandle = nullptr;
 volatile int16_t ads_fuel = 0;
 volatile uint8_t charge_state = 0;
 ChargeDiagInfo lastChargeDiag = {};

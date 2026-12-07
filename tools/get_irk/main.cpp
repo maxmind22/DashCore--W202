@@ -57,6 +57,11 @@
 #define SERVICE_UUID        "12345678-1234-1234-1234-123456789abc"
 #define CHARACTERISTIC_UUID "87654321-4321-4321-4321-cba987654321"
 
+static volatile bool irkExtractPending = false;
+static volatile unsigned long irkExtractAtMs = 0;
+static volatile uint16_t irkConnHandle = BLE_HS_CONN_HANDLE_NONE;
+static NimBLEAddress irkPeerAddr;
+
 static int irkIteratorCallback(int obj_type, union ble_store_value *val, void *cookie)
 {
   if (obj_type == BLE_STORE_OBJ_TYPE_PEER_SEC && val->sec.irk_present)
@@ -115,44 +120,16 @@ class ServerCallbacks : public NimBLEServerCallbacks
 
   void onAuthenticationComplete(ble_gap_conn_desc *desc) override
   {
-    if (desc == nullptr || !desc->sec_state.bonded)
+    if (desc == nullptr || !desc->sec_state.bonded || !desc->sec_state.authenticated)
     {
-      Serial.println("[!] Pairing failed or not bonded.");
+      Serial.println("[!] Pairing failed, not bonded, or unauthenticated (MITM/PIN required).");
       return;
     }
 
-    NimBLEAddress peerAddr(desc->peer_ota_addr);
-    NimBLEAddress idAddr(desc->peer_id_addr);
-    std::string peerMac = peerAddr.toString();
-    std::string idMac = idAddr.toString();
-    bool hasDistinctIdMac = (idMac != "00:00:00:00:00:00" && idMac != peerMac);
-
-    Serial.println("\n=======================================================");
-    Serial.println("🎉 PAIRING SUCCESSFUL!");
-    Serial.println("=======================================================");
-    Serial.printf("Connected Device MAC:  %s\n", peerMac.c_str());
-    if (hasDistinctIdMac)
-    {
-      Serial.printf("Identity MAC (Static): %s\n", idMac.c_str());
-    }
-
-    int numBonds = NimBLEDevice::getNumBonds();
-    Serial.printf("Total Bonded Devices:  %d\n\n", numBonds);
-
-    // 1. Output IRK (Identity Resolving Key) for iPhone & Android
-    bool irkFound = false;
-    ble_store_iterate(BLE_STORE_OBJ_TYPE_PEER_SEC, irkIteratorCallback, &irkFound);
-
-    // 2. Output Static / Identity MAC address (for Android 5.0.1 and older devices)
-    Serial.println("📱 [STATIC / IDENTITY MAC ADDRESS (For Android 5.0.1 / Whitelisting)]");
-    Serial.println("Add this MAC address to BLE_AUTHORIZED_MACS in src/secrets.h / src/config.h:");
-    Serial.println("------------------------------------------------------------");
-    Serial.printf("    \"%s\",\n", peerMac.c_str());
-    if (hasDistinctIdMac)
-    {
-      Serial.printf("    \"%s\",\n", idMac.c_str());
-    }
-    Serial.println("------------------------------------------------------------\n");
+    irkPeerAddr = NimBLEAddress(desc->peer_ota_addr);
+    irkConnHandle = desc->conn_handle;
+    irkExtractAtMs = millis() + 250UL;
+    irkExtractPending = true;
   }
 };
 
@@ -230,5 +207,51 @@ void setup()
 
 void loop()
 {
-  delay(1000);
+  if (irkExtractPending && (int32_t)(millis() - irkExtractAtMs) >= 0)
+  {
+    irkExtractPending = false;
+
+    std::string peerMac = irkPeerAddr.toString();
+    std::string idMac = "00:00:00:00:00:00";
+    ble_gap_conn_desc connDesc;
+    if (irkConnHandle != BLE_HS_CONN_HANDLE_NONE &&
+        ble_gap_conn_find(irkConnHandle, &connDesc) == 0)
+    {
+      idMac = NimBLEAddress(connDesc.peer_id_addr).toString();
+    }
+    irkConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    bool hasDistinctIdMac = (idMac != "00:00:00:00:00:00" && idMac != peerMac);
+
+    Serial.println("\n=======================================================");
+    Serial.println("🎉 PAIRING SUCCESSFUL!");
+    Serial.println("=======================================================");
+    Serial.printf("Connected Device MAC:  %s\n", peerMac.c_str());
+    if (hasDistinctIdMac)
+    {
+      Serial.printf("Identity MAC (Static): %s\n", idMac.c_str());
+    }
+
+    int numBonds = NimBLEDevice::getNumBonds();
+    Serial.printf("Total Bonded Devices:  %d\n\n", numBonds);
+
+    // 1. Output IRK (Identity Resolving Key) for iPhone & Android
+    bool irkFound = false;
+    ble_store_iterate(BLE_STORE_OBJ_TYPE_PEER_SEC, irkIteratorCallback, &irkFound);
+    if (!irkFound)
+    {
+      Serial.println("[!] No IRK was distributed by this device (static MAC only, or bond did not persist).\n");
+    }
+
+    // 2. Output Static / Identity MAC address (for Android 5.0.1 and older devices)
+    Serial.println("📱 [STATIC / IDENTITY MAC ADDRESS (For Android 5.0.1 / Whitelisting)]");
+    Serial.println("Add this MAC address to BLE_AUTHORIZED_MACS in src/secrets.h / src/config.h:");
+    Serial.println("------------------------------------------------------------");
+    Serial.printf("    \"%s\",\n", peerMac.c_str());
+    if (hasDistinctIdMac)
+    {
+      Serial.printf("    \"%s\",\n", idMac.c_str());
+    }
+    Serial.println("------------------------------------------------------------\n");
+  }
+  delay(20);
 }

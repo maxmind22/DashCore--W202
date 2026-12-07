@@ -2,10 +2,17 @@
 #include "globals.h"
 #include <Arduino.h>
 
+static RTC_DATA_ATTR uint8_t starter_strike_fault = STARTER_OK;
+
 static void recordStarterStrike(uint8_t fault)
 {
   starter_healthy_streak = 0;
-  if (starter_degrade_strikes < 255)
+  if (fault != starter_strike_fault)
+  {
+    starter_strike_fault = fault;
+    starter_degrade_strikes = 1;
+  }
+  else if (starter_degrade_strikes < 255)
   {
     starter_degrade_strikes++;
   }
@@ -39,7 +46,10 @@ void evaluateStarterHealth(const StarterCrankResult &res, unsigned long now)
       starterAlertUntilMs = now + STARTER_ALERT_HOLD_MS;
     }
     else if (res.peak_starter_a < STARTER_SLIP_MAX_PEAK_A &&
-             (!res.valid_r_eff || res.steady_i_a <= STARTER_SLIP_MAX_STEADY_A))
+             res.valid_r_eff &&
+             res.steady_samples >= STARTER_MIN_STEADY_SAMPLES &&
+             res.steady_i_a >= STARTER_STEADY_MIN_CURRENT_A &&
+             res.steady_i_a <= STARTER_SLIP_MAX_STEADY_A)
     {
       activeStarterAlert = STARTER_FAULT_SLIP;
       starterAlertStartMs = now;
@@ -120,6 +130,7 @@ void evaluateStarterHealth(const StarterCrankResult &res, unsigned long now)
         else if (r_ratio > 0.80f && r_ratio < 1.22f && !solenoid_abnormal)
         {
           starter_degrade_strikes = 0;
+          starter_strike_fault = STARTER_OK;
           if (starter_fault_code != STARTER_OK)
           {
             starter_healthy_streak++;
@@ -142,6 +153,23 @@ void evaluateStarterHealth(const StarterCrankResult &res, unsigned long now)
     else if (solenoid_abnormal)
     {
       recordStarterStrike(STARTER_FAULT_SOLENOID);
+    }
+    else if (res.engaged && battery_ok)
+    {
+      if (starter_strike_fault == STARTER_FAULT_SOLENOID)
+      {
+        starter_degrade_strikes = 0;
+        starter_strike_fault = STARTER_OK;
+      }
+      if (starter_fault_code == STARTER_FAULT_SOLENOID)
+      {
+        starter_healthy_streak++;
+        if (starter_healthy_streak >= STARTER_RECOVERY_STARTS)
+        {
+          starter_fault_code = STARTER_OK;
+          starter_healthy_streak = 0;
+        }
+      }
     }
 
     if (starter_fault_code != STARTER_OK)

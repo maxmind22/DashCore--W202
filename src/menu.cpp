@@ -59,7 +59,7 @@ static constexpr MenuItemDef kMenuItems[MENU_ITEM_COUNT] = {
     {MENU_ITEM_EXIT, "EXIT", true},
     {MENU_ITEM_AUTO_LOCK, "AUTO-LOCK", false},
     {MENU_ITEM_RESET_TRIP, "RESET TRIP", false},
-    {MENU_ITEM_VALET_MODE, "VALET MODE", true},
+    {MENU_ITEM_VALET_MODE, "VALET MODE", false},
     {MENU_ITEM_AUTO_STOP, "AUTO STOP", false},
     {MENU_ITEM_SLEEP_6H, "SLEEP 6 HRS", false},
     {MENU_ITEM_PAIR_PHONE, "PAIR PHONE", false},
@@ -72,7 +72,7 @@ static bool isMenuItemAllowed(uint8_t idx)
   {
     return false;
   }
-  return (!setting_valet_mode) || kMenuItems[idx].allowedInValet;
+  return (!setting_valet_mode) || isOwnerAuthenticated() || kMenuItems[idx].allowedInValet;
 }
 
 static MenuMode menuMode = MENU_CLOSED;
@@ -143,6 +143,11 @@ static void showConfirmScreen(const char *msg, unsigned long now)
 
 void openMenu(unsigned long now)
 {
+  if (setting_valet_mode && !isOwnerAuthenticated())
+  {
+    startOwnerPassiveScanForValet();
+    now = millis();
+  }
   menuMode = MENU_LIST;
   selectedIndex = 0;
   scrollOffset = 0;
@@ -156,6 +161,7 @@ void openMenu(unsigned long now)
 
 void closeMenu(unsigned long now)
 {
+  stopOwnerPassiveScanForValet();
   if (menuMode == MENU_PAIRING || isBLEPairingMode())
   {
     stopBLEPairingMode();
@@ -281,32 +287,44 @@ static void activateSelectedItem(unsigned long now)
     break;
 
   case MENU_ITEM_AUTO_LOCK:
+  {
     setting_auto_lock = !setting_auto_lock;
     saveSettingsToNVS();
-    playMenuTone(2, 70, 70, now);
-    showConfirmScreen(setting_auto_lock ? "AUTO-LOCK: ON" : "AUTO-LOCK: OFF", now);
+    unsigned long afterNow = millis();
+    playMenuTone(2, 70, 70, afterNow);
+    showConfirmScreen(setting_auto_lock ? "AUTO-LOCK: ON" : "AUTO-LOCK: OFF", afterNow);
     break;
+  }
 
   case MENU_ITEM_RESET_TRIP:
+  {
     resetFuelTripData(now, false);
-    playMenuTone(2, 70, 70, now);
-    showConfirmScreen("TRIP DATA RESET!", now);
+    unsigned long afterNow = millis();
+    playMenuTone(2, 70, 70, afterNow);
+    showConfirmScreen("TRIP DATA RESET!", afterNow);
     break;
+  }
 
   case MENU_ITEM_VALET_MODE:
+  {
     setting_valet_mode = !setting_valet_mode;
     saveSettingsToNVS();
     syncAuthStateAfterValetChange();
-    playMenuTone(2, 70, 70, now);
-    showConfirmScreen(setting_valet_mode ? "VALET MODE: ON" : "VALET MODE: OFF", now);
+    unsigned long afterNow = millis();
+    playMenuTone(2, 70, 70, afterNow);
+    showConfirmScreen(setting_valet_mode ? "VALET MODE: ON" : "VALET MODE: OFF", afterNow);
     break;
+  }
 
   case MENU_ITEM_AUTO_STOP:
+  {
     setting_auto_stop = !setting_auto_stop;
     saveSettingsToNVS();
-    playMenuTone(2, 70, 70, now);
-    showConfirmScreen(setting_auto_stop ? "AUTO STOP: ON" : "AUTO STOP: OFF", now);
+    unsigned long afterNow = millis();
+    playMenuTone(2, 70, 70, afterNow);
+    showConfirmScreen(setting_auto_stop ? "AUTO STOP: ON" : "AUTO STOP: OFF", afterNow);
     break;
+  }
 
   case MENU_ITEM_SLEEP_6H:
     extendedSleepActive = !extendedSleepActive;
@@ -319,15 +337,18 @@ static void activateSelectedItem(unsigned long now)
     break;
 
   case MENU_ITEM_PAIR_PHONE:
-    playMenuTone(2, 60, 60, now);
+  {
+    startBLEPairingMode(now);
+    unsigned long afterNow = millis();
+    playMenuTone(2, 60, 60, afterNow);
     menuMode = MENU_PAIRING;
-    subScreenStartMs = now;
+    subScreenStartMs = afterNow;
     needsFullRedraw = true;
     lastCountdownSec = -1;
     lastBarFillW = -1;
     lastPairStatusDrawn = 255;
-    startBLEPairingMode(now);
     break;
+  }
 
   case MENU_ITEM_DIAGNOSTICS:
     playMenuTone(1, 60, 0, now);
@@ -372,6 +393,14 @@ static void drawProgressBar(unsigned long elapsedMs, unsigned long totalMs, uint
 
 static void renderMenuList(unsigned long now)
 {
+  static bool lastOwnerAuth = false;
+  bool ownerAuthNow = isOwnerAuthenticated();
+  if (ownerAuthNow != lastOwnerAuth)
+  {
+    lastOwnerAuth = ownerAuthNow;
+    needsFullRedraw = true;
+  }
+
   unsigned long elapsed = now - selectStartMs;
   if (elapsed >= MENU_ACTIVATE_MS)
   {
@@ -676,7 +705,7 @@ static void renderDiagnosticsScreen(unsigned long now)
     // 4. MAP / Vacuum
     bool canActive = isCanActiveState(currentState);
     bool vacFresh = canActive && (lastVacSnap != 0) &&
-                    isCanPacketFresh(now, lastVacSnap, FRONT_MCU_TIMEOUT_MS);
+                    isCanPacketFresh(now, lastVacSnap, FRONT_MCU_CAN_TIMEOUT_MS);
     if (mapFaultSnap)
     {
       snprintf(line, sizeof(line), "MAP : SENSOR FAULT");

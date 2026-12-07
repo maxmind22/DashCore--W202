@@ -169,6 +169,7 @@ void sendCanHealthFrame(unsigned long now)
   int32_t hb_age_ms = (int32_t)(curMs - hb);
   bool regulator_ok =
       (regulatorTaskHandle != NULL) &&
+      (hb != 0) &&
       (hb_age_ms < (int32_t)REGULATOR_HEARTBEAT_TIMEOUT_MS);
   uint8_t health_state = regulator_ok ? 100 : 0;
 
@@ -219,8 +220,8 @@ static int rawAdcToTempC(uint16_t raw_adc)
 }
 
 #define INJ_HISTORY_SAMPLES 20       // 20 samples @ 50ms = 1000ms closed-throttle window
-#define DFCO_LATCH_SETTLED_MS 800UL  // Settled overrun window (skips initial ~200ms throttle-snap transient)
-#define DFCO_LATCH_MAX_AGE_MS 1200UL // Fallback max age if settled window had no completed pulse
+#define DFCO_LATCH_SETTLED_MS 250UL  // Settled overrun window (within Front MCU's 400ms DFCO engage delay)
+#define DFCO_LATCH_MAX_AGE_MS 600UL  // Fallback max age if settled window had no completed pulse
 
 static float inj_history_net_us[INJ_HISTORY_SAMPLES] = {0};
 static float inj_history_map_weighted[INJ_HISTORY_SAMPLES] = {0};
@@ -361,7 +362,7 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
 
     uint8_t prevDfcoState = dfco_cut_state;
 
-    // Transition 0 -> 1 on DFCO: injDisable just engaged after 1000ms of closed-throttle overrun.
+    // Transition 0 -> 1 on DFCO: injDisable just engaged after 400ms of closed-throttle overrun.
     // Latch average closed-throttle net pulse width and matched MAP over the settled pre-cut window.
     bool latch_active_pulse = false;
     float latched_avg_net = 0.0f;
@@ -496,10 +497,9 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
         last_inj_change_time = rxNow;
       }
 
-      // Plausible delta thresholds scaled to elapsed time with 200ms margin
-      uint32_t max_plausible_time = (inj_elapsed_ms + 200) * 1000UL;
-      if (max_plausible_time > 5000000UL)
-        max_plausible_time = 5000000UL;
+      // Plausible delta thresholds scaled to elapsed time with 200ms margin (clamped before multiply to avoid 32-bit overflow)
+      uint32_t clamped_inj_ms = (inj_elapsed_ms > 4800UL) ? 4800UL : inj_elapsed_ms;
+      uint32_t max_plausible_time = (clamped_inj_ms + 200UL) * 1000UL;
 
       bool add_inj = false;
       bool mark_inj_fresh = false;
@@ -641,6 +641,8 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
                  (rxNow - last_inj_change_time) > 500)
         {
           // Engine stopped, fuel cut active, or no pulses for > 500 ms: injectors genuinely closed
+          next_live_net_pulse = 2000.0f;
+          update_live_net = true;
           next_live_duty *= 0.75f;
           update_live_duty = true;
           next_live_us_per_psi = next_cl_us_per_psi;
@@ -650,7 +652,8 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
         // Front MCU deferred a mid-pulse snapshot) -> hold the last value instead of feeding 0%.
       }
 
-      uint32_t max_plausible_spd_delta = (uint32_t)((elapsed_ms + 200) * 1.5f);
+      uint32_t clamped_spd_ms = (elapsed_ms > 6400UL) ? 6400UL : elapsed_ms;
+      uint32_t max_plausible_spd_delta = (uint32_t)((clamped_spd_ms + 200UL) * 1.5f);
       if (max_plausible_spd_delta > 10000UL)
         max_plausible_spd_delta = 10000UL;
       bool add_spd = (delta_spd <= max_plausible_spd_delta);
@@ -794,12 +797,19 @@ static void canRxTask(void *pvParameters)
       // microseconds of frame arrival so Core 0's regulatorTask always sees fresh telemetry.
       if (twai_receive(&rxMsg, pdMS_TO_TICKS(20)) == ESP_OK)
       {
+        int drained = 1;
         processCanFrame(rxMsg, millis());
         for (int i = 1; i < CAN_RX_DRAIN_MAX; i++)
         {
           if (!canRxTaskRunning || twai_receive(&rxMsg, 0) != ESP_OK)
             break;
           processCanFrame(rxMsg, millis());
+          drained++;
+        }
+        if (drained >= CAN_RX_DRAIN_MAX)
+        {
+          // Yield briefly under CAN flood so regulatorTask on Core 0 is never starved
+          vTaskDelay(1);
         }
       }
     }
@@ -833,6 +843,7 @@ static void canRxTask(void *pvParameters)
       injector_state = 0;
       dfco_cut_state = 0;
       live_inj_duty_cycle = 0.0f;
+      live_net_pulse_us = 2000.0f;
       live_inj_us_per_psi = cl_inj_us_per_psi;
     }
     else
@@ -844,6 +855,13 @@ static void canRxTask(void *pvParameters)
         injector_state = 0;
         dfco_cut_state = 0;
         live_inj_duty_cycle = 0.0f;
+        live_net_pulse_us = 2000.0f;
+        live_inj_us_per_psi = cl_inj_us_per_psi;
+      }
+      if (!isCanPacketFresh(nowMs, lastInjPacketTime, FRONT_MCU_CAN_TIMEOUT_MS))
+      {
+        live_inj_duty_cycle = 0.0f;
+        live_net_pulse_us = 2000.0f;
         live_inj_us_per_psi = cl_inj_us_per_psi;
       }
       if (!isCanPacketFresh(nowMs, lastVacPacketTime, FRONT_MCU_CAN_TIMEOUT_MS))
@@ -896,7 +914,7 @@ void startCanRxTask()
       "CanRxTask",
       3072,
       nullptr,
-      configMAX_PRIORITIES - 1, // Just above RegulatorTask: ~4 us burst on CAN RX, 0% idle CPU
+      configMAX_PRIORITIES - 2, // Equal to RegulatorTask; yields under flood so Core 0 never starves
       &canRxTaskHandle,
       0); // Pin to Core 0 alongside RegulatorTask
 }

@@ -38,10 +38,12 @@ static const size_t NUM_AUTHORIZED_IRKS = sizeof(BLE_AUTHORIZED_IRKS) / sizeof(B
 #define DEBUG_PRINT_SECRETS 0 // Set 1 to print raw IRK keys and pairing PIN to Serial
 
 // --- BLE teardown & WDT safety timing ---
-static constexpr unsigned long BLE_PAIRING_SETTLE_MS   = 100; // Let Core 0 ble_sm_persist_keys() + LL ACK finish before disconnect
+static constexpr unsigned long BLE_PAIRING_SETTLE_MS   = 250; // Let Core 0 ble_sm_persist_keys() + LL ACK finish before disconnect
 static constexpr unsigned long BLE_DISCONNECT_DRAIN_MS = 500; // Max non-blocking wait for LL_TERMINATE_IND completion
 static constexpr unsigned long BLE_SYNC_DRAIN_MS       = 200; // Max synchronous disconnect wait (e.g. before deep sleep)
-static constexpr unsigned long BLE_STOP_SETTLE_MS       = 60;  // Quiet window for controller to ACK disc_cancel/adv_stop & drain timers
+static constexpr unsigned long BLE_STOP_SETTLE_MS      = 60;  // Quiet window for controller to ACK disc_cancel/adv_stop & drain timers
+static constexpr unsigned long BLE_AUTH_TIMEOUT_MS     = 20000; // Drop unauthenticated connections to avoid single-slot DoS
+static constexpr uint32_t      BLE_SCAN_CYCLE_SEC      = 60;    // Periodic scan cycle (Core 0 clears NimBLE cache on completion)
 static constexpr uint32_t      BLE_WDT_DEINIT_TIMEOUT_S = 3;  // > NimBLE's 2000ms ble_hs_stop timeout (Core 1 WDT is 1s)
 static constexpr uint32_t      BLE_WDT_NORMAL_TIMEOUT_S = 1;  // Matches setup() esp_task_wdt_init(1, true)
 static constexpr uint16_t      ESP32_MAX_BLE_CONN_HANDLES = 9; // ESP32 controller supports handles 0..8
@@ -50,10 +52,12 @@ static constexpr uint16_t      ESP32_MAX_BLE_CONN_HANDLES = 9; // ESP32 controll
 #define MAX_PERSISTED_IRKS 8
 #define NVS_IRK_NAMESPACE  "ble_irks"
 
+static portMUX_TYPE irkMux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t  persistedIRKs[MAX_PERSISTED_IRKS][16];
 static uint8_t  persistedIRKCount = 0;
 
 static bool bleInitialized = false;
+static bool bleServerStarted = false;
 static bool bleScanning = false;
 static bool classicBtMemReleased = false;
 
@@ -75,21 +79,35 @@ static volatile bool bleTeardownPending = false;
 static volatile bool pairingBondSyncPending = false;
 static volatile bool blePairingMode = false;
 static volatile bool blePairPendingConfirm = false;
+static volatile bool valetScanActive = false;
+static volatile bool scanRestartPending = false;
 static volatile BlePairingStatus blePairStatus = BLE_PAIR_IDLE;
+static volatile uint16_t pendingAuthConnHandle = BLE_HS_CONN_HANDLE_NONE;
+static volatile unsigned long pendingAuthStartMs = 0;
+static volatile uint16_t pairedConnHandle = BLE_HS_CONN_HANDLE_NONE;
+static volatile bool unauthBondDeletePending = false;
+static volatile unsigned long unauthBondDeleteAtMs = 0;
+static ble_addr_t unauthPeerAddr = {};
 
 struct IrkSyncResult
 {
   bool irkFound;
   bool newIrkSaved;
+  bool filterByPeer;
+  ble_addr_t targetPeerAddr;
 };
 
-static bool teardownDrainActive = false;
+static volatile bool teardownDrainActive = false;
 static bool teardownDisconnectSent = false;
 static unsigned long teardownStartMs = 0;
-static unsigned long lastScanRefreshMs = 0;
 
 static int secStoreIteratorCallback(int obj_type, union ble_store_value *val, void *cookie);
 static void loadPersistedIRKs();
+static void onBleScanComplete(NimBLEScanResults results)
+{
+  (void)results;
+  scanRestartPending = true;
+}
 
 // Temporarily widen Task WDT only if the calling task (Core 1 loopTask) is currently subscribed.
 // NimBLEDevice::deinit() / ble_hs_stop() can block up to 2000ms if a peer drops out of range,
@@ -121,16 +139,17 @@ static void stopScanAndAdvertising()
   if (!bleInitialized && !NimBLEDevice::getInitialized())
   {
     bleScanning = false;
+    scanRestartPending = false;
     return;
   }
 
-  NimBLEScan *pBLEScan = NimBLEDevice::getScan();
-  if (pBLEScan != nullptr && pBLEScan->isScanning())
+  // Cancel active discovery via NimBLE GAP API (uses ble_hs_lock without touching m_advertisedDevicesVector on Core 1)
+  if (ble_gap_disc_active())
   {
-    pBLEScan->stop();
-    pBLEScan->clearResults();
+    ble_gap_disc_cancel();
   }
   bleScanning = false;
+  scanRestartPending = false;
 
   NimBLEAdvertising *pAdv = NimBLEDevice::getAdvertising();
   if (pAdv != nullptr && pAdv->isAdvertising())
@@ -163,16 +182,8 @@ static size_t terminateAndCountOpenConnections(bool initiateTerminate)
 // Centralized authorization helper
 static void grantPhoneAuthorization(const char *reason, const char *deviceInfo, bool fromPairing = false)
 {
-  if (phoneAuthorized || isPhoneAuthorized())
+  if (phoneAuthorized || (!valetScanActive && isPhoneAuthorized()))
     return;
-
-  if (fromPairing)
-  {
-    pairingBondSyncPending = true;
-  }
-  phoneAuthorized = true;
-  authTonePending = true;
-  bleTeardownPending = true;
 
   Serial.printf("\n=======================================================\n");
   Serial.printf("🎉 [SECURITY] Authorization Granted: %s\n", reason ? reason : "Phone Authorized");
@@ -181,6 +192,15 @@ static void grantPhoneAuthorization(const char *reason, const char *deviceInfo, 
     Serial.printf("   Device: %s\n", deviceInfo);
   }
   Serial.printf("=======================================================\n\n");
+
+  if (fromPairing)
+  {
+    pairingBondSyncPending = true;
+  }
+  phoneAuthorized = true;
+  valetScanActive = false;
+  authTonePending = true;
+  bleTeardownPending = true;
 }
 
 void processBLEEvents()
@@ -189,6 +209,27 @@ void processBLEEvents()
   {
     authTonePending = false;
     playAuthSuccessTone();
+  }
+
+  if (unauthBondDeletePending && (int32_t)(millis() - unauthBondDeleteAtMs) >= 0)
+  {
+    unauthBondDeletePending = false;
+    if (NimBLEDevice::getInitialized())
+    {
+      ble_addr_t addr = unauthPeerAddr;
+      ble_store_util_delete_peer(&addr);
+    }
+  }
+
+  if (!bleTeardownPending && pendingAuthConnHandle != BLE_HS_CONN_HANDLE_NONE &&
+      (millis() - pendingAuthStartMs >= BLE_AUTH_TIMEOUT_MS))
+  {
+    uint16_t staleHandle = pendingAuthConnHandle;
+    pendingAuthConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    if (NimBLEDevice::getInitialized())
+    {
+      ble_gap_terminate(staleHandle, BLE_ERR_REM_USER_CONN_TERM);
+    }
   }
 
   if (bleTeardownPending)
@@ -221,16 +262,26 @@ void processBLEEvents()
         return;
       }
       pairingBondSyncPending = false;
-      IrkSyncResult syncRes = {false, false};
+      IrkSyncResult syncRes = {false, false, false, {}};
       if (NimBLEDevice::getInitialized())
       {
+        ble_gap_conn_desc connDesc;
+        if (pairedConnHandle != BLE_HS_CONN_HANDLE_NONE &&
+            ble_gap_conn_find(pairedConnHandle, &connDesc) == 0 &&
+            (connDesc.peer_id_addr.val[0] | connDesc.peer_id_addr.val[1] | connDesc.peer_id_addr.val[2] |
+             connDesc.peer_id_addr.val[3] | connDesc.peer_id_addr.val[4] | connDesc.peer_id_addr.val[5]) != 0)
+        {
+          syncRes.filterByPeer = true;
+          syncRes.targetPeerAddr = connDesc.peer_id_addr;
+        }
         ble_store_iterate(BLE_STORE_OBJ_TYPE_PEER_SEC, secStoreIteratorCallback, &syncRes);
       }
+      pairedConnHandle = BLE_HS_CONN_HANDLE_NONE;
       if (blePairPendingConfirm)
       {
         blePairPendingConfirm = false;
         blePairStatus = syncRes.newIrkSaved ? BLE_PAIR_SUCCESS
-                                            : (syncRes.irkFound ? BLE_PAIR_ALREADY_KNOWN : BLE_PAIR_SUCCESS);
+                                            : (syncRes.irkFound ? BLE_PAIR_ALREADY_KNOWN : BLE_PAIR_FAILED);
       }
       teardownStartMs = nowMs;
       terminateAndCountOpenConnections(true);
@@ -263,25 +314,18 @@ void processBLEEvents()
     return;
   }
 
-  // Periodically restart the continuous scan. With maxResults = 0 NimBLE still keeps an entry
-  // for ADV_IND advertisers while it waits for their scan response; entries whose response is
-  // never received would otherwise linger forever. stop() flushes them (maxResults == 0).
-  if (bleScanning && !phoneAuthorized && !isPhoneAuthorized())
+  // Restart next bounded scan cycle after Core 0 completes a 60 s scan and clears its internal cache.
+  if (scanRestartPending && bleScanning && !blePairingMode &&
+      !phoneAuthorized && (!isPhoneAuthorized() || valetScanActive))
   {
-    unsigned long nowMs = millis();
-    if (nowMs - lastScanRefreshMs >= BLE_SCAN_REFRESH_MS)
+    scanRestartPending = false;
+    NimBLEScan *pBLEScan = NimBLEDevice::getScan();
+    if (pBLEScan != nullptr && !ble_gap_disc_active())
     {
-      lastScanRefreshMs = nowMs;
-      NimBLEScan *pBLEScan = NimBLEDevice::getScan();
-      if (pBLEScan != nullptr && pBLEScan->isScanning())
+      if (!pBLEScan->start(BLE_SCAN_CYCLE_SEC, onBleScanComplete, true))
       {
-        pBLEScan->stop(); // Also clears stored results because maxResults == 0
-        pBLEScan->clearResults();
-        if (!pBLEScan->start(0, nullptr, true)) // is_continue: results already cleared while stopped
-        {
-          Serial.println("[SECURITY] ERROR: BLE scan refresh failed to restart!");
-          bleScanning = false;
-        }
+        Serial.println("[SECURITY] ERROR: BLE scan cycle failed to restart!");
+        bleScanning = false;
       }
     }
   }
@@ -291,28 +335,31 @@ void processBLEEvents()
 // Load all persisted IRKs from NVS into runtime array
 static void loadPersistedIRKs()
 {
+  uint8_t loadedIRKs[MAX_PERSISTED_IRKS][16] = {};
+  uint8_t loadedCount = 0;
+
   Preferences prefs;
   prefs.begin(NVS_IRK_NAMESPACE, false); // read-write so namespace is created if absent
-  persistedIRKCount = prefs.getUChar("count", 0);
-  if (persistedIRKCount > MAX_PERSISTED_IRKS)
-    persistedIRKCount = MAX_PERSISTED_IRKS;
+  loadedCount = prefs.getUChar("count", 0);
+  if (loadedCount > MAX_PERSISTED_IRKS)
+    loadedCount = MAX_PERSISTED_IRKS;
 
-  for (uint8_t i = 0; i < persistedIRKCount; i++)
+  for (uint8_t i = 0; i < loadedCount; i++)
   {
     char key[16];
     snprintf(key, sizeof(key), "irk_%u", i);
-    size_t len = prefs.getBytes(key, persistedIRKs[i], 16);
+    size_t len = prefs.getBytes(key, loadedIRKs[i], 16);
     if (len != 16)
     {
       // Corrupt entry — zero it out
-      memset(persistedIRKs[i], 0, 16);
+      memset(loadedIRKs[i], 0, 16);
     }
     else
     {
 #if DEBUG_PRINT_SECRETS
       Serial.printf("[SECURITY] Loaded persisted IRK #%u: { ", i);
       for (int k = 0; k < 16; k++)
-        Serial.printf("0x%02X%s", persistedIRKs[i][k], (k == 15) ? "" : ", ");
+        Serial.printf("0x%02X%s", loadedIRKs[i][k], (k == 15) ? "" : ", ");
       Serial.println(" }");
 #else
       Serial.printf("[SECURITY] Loaded persisted IRK #%u: [REDACTED]\n", i);
@@ -321,16 +368,21 @@ static void loadPersistedIRKs()
   }
   prefs.end();
 
-  if (persistedIRKCount > 0)
-    Serial.printf("[SECURITY] %u dynamic IRK(s) loaded from NVS.\n", persistedIRKCount);
+  portENTER_CRITICAL(&irkMux);
+  persistedIRKCount = loadedCount;
+  memcpy(persistedIRKs, loadedIRKs, sizeof(persistedIRKs));
+  portEXIT_CRITICAL(&irkMux);
+
+  if (loadedCount > 0)
+    Serial.printf("[SECURITY] %u dynamic IRK(s) loaded from NVS.\n", loadedCount);
   else if (NUM_AUTHORIZED_IRKS > 0)
     Serial.printf("[SECURITY] %u compile-time IRK(s) configured in secrets.h.\n", (unsigned int)NUM_AUTHORIZED_IRKS);
   else
     Serial.println("[SECURITY] No persisted IRKs in NVS. Pair a phone to auto-save its IRK.");
 }
 
-// Check if an IRK already exists in compile-time or persisted lists
-static bool isIRKAlreadyKnown(const uint8_t irk[16])
+// Check if an IRK already exists in compile-time or persisted lists (caller holds irkMux)
+static bool isIRKAlreadyKnownLocked(const uint8_t irk[16])
 {
   if (isZeroKey(irk))
     return true; // Don't store zero keys
@@ -366,12 +418,20 @@ static bool isIRKAlreadyKnown(const uint8_t irk[16])
 // Persist a new IRK to NVS and add to runtime array
 static bool persistNewIRK(const uint8_t irk[16])
 {
-  if (isIRKAlreadyKnown(irk))
+  uint8_t irkSnapshot[MAX_PERSISTED_IRKS][16];
+  uint8_t countSnapshot = 0;
+  bool shifted = false;
+
+  portENTER_CRITICAL(&irkMux);
+  if (isIRKAlreadyKnownLocked(irk))
+  {
+    portEXIT_CRITICAL(&irkMux);
     return false; // Already known, skip
+  }
 
   if (persistedIRKCount >= MAX_PERSISTED_IRKS)
   {
-    Serial.println("[SECURITY] ⚠️  IRK store full! Shifting out oldest entry.");
+    shifted = true;
     // Shift all entries down, discarding [0] (oldest)
     for (uint8_t i = 0; i < MAX_PERSISTED_IRKS - 1; i++)
       memcpy(persistedIRKs[i], persistedIRKs[i + 1], 16);
@@ -381,27 +441,43 @@ static bool persistNewIRK(const uint8_t irk[16])
   // Add to runtime array
   memcpy(persistedIRKs[persistedIRKCount], irk, 16);
   persistedIRKCount++;
+  countSnapshot = persistedIRKCount;
+  memcpy(irkSnapshot, persistedIRKs, sizeof(irkSnapshot));
+  portEXIT_CRITICAL(&irkMux);
 
+  if (shifted)
+  {
+    Serial.println("[SECURITY] ⚠️  IRK store full! Shifting out oldest entry.");
+  }
+
+  if (esp_task_wdt_status(nullptr) == ESP_OK)
+  {
+    esp_task_wdt_reset();
+  }
   // Write entire store to NVS and clean any stale keys
   Preferences prefs;
   prefs.begin(NVS_IRK_NAMESPACE, false); // read-write
-  prefs.putUChar("count", persistedIRKCount);
-  for (uint8_t i = 0; i < persistedIRKCount; i++)
+  prefs.putUChar("count", countSnapshot);
+  for (uint8_t i = 0; i < countSnapshot; i++)
   {
     char key[16];
     snprintf(key, sizeof(key), "irk_%u", i);
-    prefs.putBytes(key, persistedIRKs[i], 16);
+    prefs.putBytes(key, irkSnapshot[i], 16);
   }
-  for (uint8_t i = persistedIRKCount; i < MAX_PERSISTED_IRKS; i++)
+  for (uint8_t i = countSnapshot; i < MAX_PERSISTED_IRKS; i++)
   {
     char key[16];
     snprintf(key, sizeof(key), "irk_%u", i);
     prefs.remove(key);
   }
   prefs.end();
+  if (esp_task_wdt_status(nullptr) == ESP_OK)
+  {
+    esp_task_wdt_reset();
+  }
 
 #if DEBUG_PRINT_SECRETS
-  Serial.printf("\n🔐 [SECURITY] NEW IRK auto-persisted to NVS (slot #%u):\n", persistedIRKCount - 1);
+  Serial.printf("\n🔐 [SECURITY] NEW IRK auto-persisted to NVS (slot #%u):\n", countSnapshot - 1);
   Serial.print("   { ");
   for (int i = 0; i < 16; i++)
   {
@@ -411,7 +487,7 @@ static bool persistNewIRK(const uint8_t irk[16])
   }
   Serial.println(" }");
 #else
-  Serial.printf("\n🔐 [SECURITY] NEW IRK auto-persisted to NVS (slot #%u): [REDACTED]\n", persistedIRKCount - 1);
+  Serial.printf("\n🔐 [SECURITY] NEW IRK auto-persisted to NVS (slot #%u): [REDACTED]\n", countSnapshot - 1);
 #endif
   Serial.println("   ✅ This phone will be detected passively from now on — no more pairing needed!\n");
 
@@ -508,9 +584,19 @@ static bool resolveRPA(const uint8_t rpa[6], const uint8_t irk[16])
 // Resolve an RPA against all NVS-persisted IRKs
 static bool resolveRPAAgainstPersistedIRKs(const uint8_t rpa[6])
 {
-  for (uint8_t i = 0; i < persistedIRKCount; i++)
+  uint8_t irkSnapshot[MAX_PERSISTED_IRKS][16];
+  uint8_t countSnapshot = 0;
+
+  portENTER_CRITICAL(&irkMux);
+  countSnapshot = persistedIRKCount;
+  if (countSnapshot > MAX_PERSISTED_IRKS)
+    countSnapshot = MAX_PERSISTED_IRKS;
+  memcpy(irkSnapshot, persistedIRKs, (size_t)countSnapshot * 16);
+  portEXIT_CRITICAL(&irkMux);
+
+  for (uint8_t i = 0; i < countSnapshot; i++)
   {
-    if (resolveRPA(rpa, persistedIRKs[i]))
+    if (resolveRPA(rpa, irkSnapshot[i]))
       return true;
   }
   return false;
@@ -518,29 +604,39 @@ static bool resolveRPAAgainstPersistedIRKs(const uint8_t rpa[6])
 
 static int secStoreIteratorCallback(int obj_type, union ble_store_value *val, void *cookie)
 {
-  if (obj_type == BLE_STORE_OBJ_TYPE_PEER_SEC && val->sec.irk_present)
+  if (obj_type == BLE_STORE_OBJ_TYPE_PEER_SEC)
   {
-    bool saved = persistNewIRK(val->sec.irk);
-#if DEBUG_PRINT_SECRETS
-    Serial.println("\n🔑 [SECURITY] Active Bonded Phone IRK extracted from Bond Store:");
-    Serial.print("   { ");
-    for (int i = 0; i < 16; i++)
-    {
-      Serial.printf("0x%02X%s", val->sec.irk[i], (i == 15) ? "" : ", ");
-      if (i == 7)
-        Serial.print("\n     ");
-    }
-    Serial.println(" }\n");
-#else
-    Serial.println("\n🔑 [SECURITY] Active Bonded Phone IRK extracted from Bond Store: [REDACTED]\n");
-#endif
     IrkSyncResult *res = (IrkSyncResult *)cookie;
-    if (res)
+    if (res && res->filterByPeer &&
+        (val->sec.peer_addr.type != res->targetPeerAddr.type ||
+         memcmp(val->sec.peer_addr.val, res->targetPeerAddr.val, 6) != 0))
     {
-      res->irkFound = true;
-      if (saved)
+      return 0;
+    }
+
+    if (val->sec.irk_present)
+    {
+      bool saved = persistNewIRK(val->sec.irk);
+#if DEBUG_PRINT_SECRETS
+      Serial.println("\n🔑 [SECURITY] Active Bonded Phone IRK extracted from Bond Store:");
+      Serial.print("   { ");
+      for (int i = 0; i < 16; i++)
       {
-        res->newIrkSaved = true;
+        Serial.printf("0x%02X%s", val->sec.irk[i], (i == 15) ? "" : ", ");
+        if (i == 7)
+          Serial.print("\n     ");
+      }
+      Serial.println(" }\n");
+#else
+      Serial.println("\n🔑 [SECURITY] Active Bonded Phone IRK extracted from Bond Store: [REDACTED]\n");
+#endif
+      if (res)
+      {
+        res->irkFound = true;
+        if (saved)
+        {
+          res->newIrkSaved = true;
+        }
       }
     }
   }
@@ -561,12 +657,14 @@ static bool isZeroBleAddr(const uint8_t addr[6])
 // Check if a given peer address is recognized (via MAC whitelist or IRK RPA resolution)
 static bool isAddressAuthorized(const uint8_t rawAddr[6], const char *macStr, char *matchedDesc, size_t descSize)
 {
-  if (macStr != nullptr && macStr[0] != '\0')
+  if (macStr != nullptr && macStr[0] != '\0' &&
+      !matchesMacString(macStr, "00:00:00:00:00:00"))
   {
     // 1. Check MAC whitelist
     for (size_t i = 0; i < NUM_AUTHORIZED_MACS; i++)
     {
-      if (BLE_AUTHORIZED_MACS[i] && strlen(BLE_AUTHORIZED_MACS[i]) >= 12)
+      if (BLE_AUTHORIZED_MACS[i] && strlen(BLE_AUTHORIZED_MACS[i]) >= 12 &&
+          !matchesMacString(BLE_AUTHORIZED_MACS[i], "00:00:00:00:00:00"))
       {
         if (matchesMacString(macStr, BLE_AUTHORIZED_MACS[i]))
         {
@@ -577,7 +675,7 @@ static bool isAddressAuthorized(const uint8_t rawAddr[6], const char *macStr, ch
     }
   }
 
-  if (rawAddr != nullptr)
+  if (rawAddr != nullptr && !isZeroBleAddr(rawAddr))
   {
     // 2. Check compile-time IRKs from secrets.h
     for (size_t i = 0; i < NUM_AUTHORIZED_IRKS; i++)
@@ -621,7 +719,10 @@ class SecurityServerCallbacks : public NimBLEServerCallbacks
 
     if (blePairingMode)
     {
-      Serial.printf("[SECURITY] Pairing mode active — awaiting PIN authentication for %s.\n", devMacStr);
+      Serial.printf("[SECURITY] Pairing mode active — requesting PIN authentication for %s.\n", devMacStr);
+      pendingAuthConnHandle = desc->conn_handle;
+      pendingAuthStartMs = millis();
+      NimBLEDevice::startSecurity(desc->conn_handle);
       return;
     }
 
@@ -643,14 +744,19 @@ class SecurityServerCallbacks : public NimBLEServerCallbacks
       return;
     }
 
-    // 2. Unrecognized phone — allow connection to proceed for PIN-based pairing
-    Serial.printf("[SECURITY] Unrecognized phone %s — awaiting PIN authentication.\n", devMacStr);
+    // 2. Unrecognized phone — initiate SMP security and arm unauthenticated connection timeout
+    Serial.printf("[SECURITY] Unrecognized phone %s — requesting PIN authentication.\n", devMacStr);
+    pendingAuthConnHandle = desc->conn_handle;
+    pendingAuthStartMs = millis();
+    NimBLEDevice::startSecurity(desc->conn_handle);
   }
 
   void onAuthenticationComplete(ble_gap_conn_desc *desc) override
   {
     if (desc == nullptr)
       return;
+
+    pendingAuthConnHandle = BLE_HS_CONN_HANDLE_NONE;
 
     if (bleTeardownPending)
     {
@@ -665,16 +771,23 @@ class SecurityServerCallbacks : public NimBLEServerCallbacks
 
     if (blePairingMode)
     {
-      if (!desc->sec_state.encrypted || !desc->sec_state.bonded)
+      if (!desc->sec_state.encrypted || !desc->sec_state.bonded || !desc->sec_state.authenticated)
       {
-        Serial.printf("[SECURITY] Pairing mode auth FAILED for %s (encrypted=%d, bonded=%d) — disconnecting.\n",
-                      devMacStr, desc->sec_state.encrypted, desc->sec_state.bonded);
+        Serial.printf("[SECURITY] Pairing mode auth FAILED for %s (enc=%d, bond=%d, auth=%d) — disconnecting.\n",
+                      devMacStr, desc->sec_state.encrypted, desc->sec_state.bonded, desc->sec_state.authenticated);
+        if (desc->sec_state.bonded)
+        {
+          unauthPeerAddr = desc->peer_id_addr;
+          unauthBondDeleteAtMs = millis() + 200UL;
+          unauthBondDeletePending = true;
+        }
         blePairStatus = BLE_PAIR_FAILED;
         NimBLEDevice::getServer()->disconnect(desc->conn_handle);
         return;
       }
 
-      Serial.printf("[SECURITY] Pairing mode auth successful for %s (bonded + encrypted)\n", devMacStr);
+      Serial.printf("[SECURITY] Pairing mode auth successful for %s (bonded + encrypted + authenticated)\n", devMacStr);
+      pairedConnHandle = desc->conn_handle;
       blePairPendingConfirm = true;
       pairingBondSyncPending = true;
       bleTeardownPending = true;
@@ -688,15 +801,22 @@ class SecurityServerCallbacks : public NimBLEServerCallbacks
       return;
     }
 
-    if (!desc->sec_state.encrypted || !desc->sec_state.bonded)
+    if (!desc->sec_state.encrypted || !desc->sec_state.bonded || !desc->sec_state.authenticated)
     {
-      Serial.printf("[SECURITY] Pairing / auth FAILED for %s (encrypted=%d, bonded=%d) — disconnecting.\n",
-                    devMacStr, desc->sec_state.encrypted, desc->sec_state.bonded);
+      Serial.printf("[SECURITY] Pairing / auth FAILED for %s (enc=%d, bond=%d, auth=%d) — disconnecting.\n",
+                    devMacStr, desc->sec_state.encrypted, desc->sec_state.bonded, desc->sec_state.authenticated);
+      if (desc->sec_state.bonded)
+      {
+        unauthPeerAddr = desc->peer_id_addr;
+        unauthBondDeleteAtMs = millis() + 200UL;
+        unauthBondDeletePending = true;
+      }
       NimBLEDevice::getServer()->disconnect(desc->conn_handle);
       return;
     }
 
-    Serial.printf("[SECURITY] Pairing / authentication successful for %s (bonded + encrypted)\n", devMacStr);
+    Serial.printf("[SECURITY] Pairing / authentication successful for %s (bonded + encrypted + authenticated)\n", devMacStr);
+    pairedConnHandle = desc->conn_handle;
 
     char matchDesc[48];
     if (isAddressAuthorized(desc->peer_ota_addr.val, devMacStr, matchDesc, sizeof(matchDesc)) ||
@@ -737,7 +857,8 @@ class SecurityServerCallbacks : public NimBLEServerCallbacks
   void onDisconnect(NimBLEServer *pServer) override
   {
     (void)pServer;
-    if ((blePairingMode || (!phoneAuthorized && !isPhoneAuthorized())) &&
+    pendingAuthConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    if ((blePairingMode || (!valetScanActive && !phoneAuthorized && !isPhoneAuthorized())) &&
         !bleTeardownPending && !teardownDrainActive)
     {
       NimBLEDevice::startAdvertising();
@@ -749,7 +870,8 @@ class SecurityScanCallbacks : public NimBLEAdvertisedDeviceCallbacks
 {
   void onResult(NimBLEAdvertisedDevice *advertisedDevice) override
   {
-    if (phoneAuthorized || isPhoneAuthorized() || bleTeardownPending || advertisedDevice == nullptr)
+    if (phoneAuthorized || (!valetScanActive && isPhoneAuthorized()) ||
+        blePairingMode || bleTeardownPending || advertisedDevice == nullptr)
       return;
 
     // Optional RSSI threshold check FIRST (before formatting address or running AES-128)
@@ -796,7 +918,7 @@ static void configureScan(NimBLEScan *pBLEScan)
   pBLEScan->setWindow(50);                                      // 50ms window (balanced 50% scan / 50% advertising duty cycle)
 }
 
-static void initBLEStackAndServer(bool restoreBonds)
+static void initBLEStackAndServer(bool restoreBonds, bool withServer = true)
 {
   if (!bleInitialized)
   {
@@ -807,6 +929,7 @@ static void initBLEStackAndServer(bool restoreBonds)
 
     NimBLEDevice::setSecurityAuth(true, true, false);       // Bonding + MITM enforced, SC off for compatibility
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY); // ESP32 "displays" PIN, phone must type it
+    NimBLEDevice::setSecurityPasskey(BLE_PAIRING_PIN);
 
     // 1. Load auto-persisted IRKs from NVS first to populate runtime array
     loadPersistedIRKs();
@@ -814,7 +937,7 @@ static void initBLEStackAndServer(bool restoreBonds)
     // 2. Restore/sync bonded phone IRKs from NimBLE bond store for passive scanning
     if (restoreBonds)
     {
-      IrkSyncResult syncRes = {false, false};
+      IrkSyncResult syncRes = {false, false, false, {}};
       ble_store_iterate(BLE_STORE_OBJ_TYPE_PEER_SEC, secStoreIteratorCallback, &syncRes);
       if (syncRes.irkFound)
       {
@@ -826,32 +949,40 @@ static void initBLEStackAndServer(bool restoreBonds)
       }
     }
 
-    NimBLEServer *pServer = NimBLEDevice::createServer();
-    pServer->advertiseOnDisconnect(false);          // Prevent NimBLEServer from auto-restarting adv during auth teardown
-    pServer->setCallbacks(&serverCallbacks, false); // deleteCallbacks = false: serverCallbacks is static BSS
-
-    NimBLEService *pService = pServer->createService(SERVICE_UUID);
-    NimBLECharacteristic *pChar = pService->createCharacteristic(
-        CHARACTERISTIC_UUID,
-        NIMBLE_PROPERTY::READ);
-    pChar->setValue("DashCore Auth");
-    pService->start();
-    pServer->start();
-
-    NimBLEAdvertising *pAdvertising = NimBLEDevice::getAdvertising();
-    pAdvertising->addServiceUUID(SERVICE_UUID);
-    pAdvertising->setScanResponse(true);
-    pAdvertising->setName(BLE_DEVICE_NAME);
-    pAdvertising->start();
-
     bleInitialized = true;
   }
-  else
+
+  if (withServer)
   {
-    NimBLEAdvertising *pAdv = NimBLEDevice::getAdvertising();
-    if (pAdv != nullptr && !pAdv->isAdvertising())
+    if (!bleServerStarted)
     {
-      pAdv->start();
+      NimBLEServer *pServer = NimBLEDevice::createServer();
+      pServer->advertiseOnDisconnect(false);          // Prevent NimBLEServer from auto-restarting adv during auth teardown
+      pServer->setCallbacks(&serverCallbacks, false); // deleteCallbacks = false: serverCallbacks is static BSS
+
+      NimBLEService *pService = pServer->createService(SERVICE_UUID);
+      NimBLECharacteristic *pChar = pService->createCharacteristic(
+          CHARACTERISTIC_UUID,
+          NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::READ_AUTHEN);
+      pChar->setValue("DashCore Auth");
+      pService->start();
+      pServer->start();
+
+      NimBLEAdvertising *pAdvertising = NimBLEDevice::getAdvertising();
+      pAdvertising->addServiceUUID(SERVICE_UUID);
+      pAdvertising->setScanResponse(true);
+      pAdvertising->setName(BLE_DEVICE_NAME);
+      pAdvertising->start();
+
+      bleServerStarted = true;
+    }
+    else
+    {
+      NimBLEAdvertising *pAdv = NimBLEDevice::getAdvertising();
+      if (pAdv != nullptr && !pAdv->isAdvertising())
+      {
+        pAdv->start();
+      }
     }
   }
 }
@@ -869,11 +1000,14 @@ void setupBLESecurity()
   if (isPhoneAuthorized())
     return;
 
+  valetScanActive = false;
   bleTeardownPending = false;
   teardownDrainActive = false;
   teardownDisconnectSent = false;
+  scanRestartPending = false;
+  pendingAuthConnHandle = BLE_HS_CONN_HANDLE_NONE;
 
-  initBLEStackAndServer(true);
+  initBLEStackAndServer(true, true);
 
   NimBLEScan *pBLEScan = NimBLEDevice::getScan();
   if (pBLEScan != nullptr)
@@ -882,8 +1016,7 @@ void setupBLESecurity()
 
     Serial.println("[SECURITY] Starting continuous BLE scan & server (until authorized or sleep)...");
     bleScanning = true;
-    lastScanRefreshMs = millis();
-    if (!pBLEScan->start(0, nullptr, false))
+    if (!pBLEScan->start(BLE_SCAN_CYCLE_SEC, onBleScanComplete, true))
     {
       Serial.println("[SECURITY] ERROR: BLE Scan failed to start!");
       bleScanning = false;
@@ -893,11 +1026,14 @@ void setupBLESecurity()
 
 void teardownBLESecurity()
 {
-  bleTeardownPending = false;
-  teardownDrainActive = false;
+  bleTeardownPending = true;
+  teardownDrainActive = true;
   teardownDisconnectSent = false;
   blePairingMode = false;
   blePairPendingConfirm = false;
+  valetScanActive = false;
+  scanRestartPending = false;
+  pendingAuthConnHandle = BLE_HS_CONN_HANDLE_NONE;
 
   const bool nimbleUp = NimBLEDevice::getInitialized();
   const esp_bt_controller_status_t btStatus = esp_bt_controller_get_status();
@@ -906,13 +1042,6 @@ void teardownBLESecurity()
   {
     if (nimbleUp)
     {
-      if (pairingBondSyncPending)
-      {
-        pairingBondSyncPending = false;
-        IrkSyncResult syncRes = {false, false};
-        ble_store_iterate(BLE_STORE_OBJ_TYPE_PEER_SEC, secStoreIteratorCallback, &syncRes);
-      }
-
       stopScanAndAdvertising();
 
       // Give controller and host stack a quiet window to complete cancellation of
@@ -925,6 +1054,38 @@ void teardownBLESecurity()
           esp_task_wdt_reset();
         }
         delay(5);
+      }
+
+      if (pairingBondSyncPending)
+      {
+        pairingBondSyncPending = false;
+        IrkSyncResult syncRes = {false, false, false, {}};
+        ble_gap_conn_desc connDesc;
+        if (pairedConnHandle != BLE_HS_CONN_HANDLE_NONE &&
+            ble_gap_conn_find(pairedConnHandle, &connDesc) == 0 &&
+            (connDesc.peer_id_addr.val[0] | connDesc.peer_id_addr.val[1] | connDesc.peer_id_addr.val[2] |
+             connDesc.peer_id_addr.val[3] | connDesc.peer_id_addr.val[4] | connDesc.peer_id_addr.val[5]) != 0)
+        {
+          syncRes.filterByPeer = true;
+          syncRes.targetPeerAddr = connDesc.peer_id_addr;
+        }
+        ble_store_iterate(BLE_STORE_OBJ_TYPE_PEER_SEC, secStoreIteratorCallback, &syncRes);
+      }
+      pairedConnHandle = BLE_HS_CONN_HANDLE_NONE;
+
+      if (unauthBondDeletePending)
+      {
+        while ((int32_t)(millis() - unauthBondDeleteAtMs) < 0)
+        {
+          if (esp_task_wdt_status(nullptr) == ESP_OK)
+          {
+            esp_task_wdt_reset();
+          }
+          delay(5);
+        }
+        unauthBondDeletePending = false;
+        ble_addr_t addr = unauthPeerAddr;
+        ble_store_util_delete_peer(&addr);
       }
 
       // If called synchronously while a link is still active (e.g. enterPowerDownSleep),
@@ -946,6 +1107,8 @@ void teardownBLESecurity()
     else
     {
       pairingBondSyncPending = false;
+      pairedConnHandle = BLE_HS_CONN_HANDLE_NONE;
+      unauthBondDeletePending = false;
     }
 
     bool wdtExtended = extendLoopTaskWdtForBLE();
@@ -964,18 +1127,75 @@ void teardownBLESecurity()
     restoreLoopTaskWdtAfterBLE(wdtExtended);
 
     bleInitialized = false;
+    bleServerStarted = false;
     bleScanning = false;
   }
   else
   {
     pairingBondSyncPending = false;
+    pairedConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    unauthBondDeletePending = false;
+    bleServerStarted = false;
     bleScanning = false;
   }
+
+  bleTeardownPending = false;
+  teardownDrainActive = false;
+  teardownDisconnectSent = false;
 }
 
 bool isPhoneAuthorized()
 {
   return phoneAuthorized || phoneAuthBypassed || setting_valet_mode;
+}
+
+bool isOwnerAuthenticated()
+{
+  return phoneAuthorized || phoneAuthBypassed;
+}
+
+void startOwnerPassiveScanForValet()
+{
+  if (!setting_valet_mode || isOwnerAuthenticated())
+    return;
+
+  if (!classicBtMemReleased && esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE)
+  {
+    esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+    classicBtMemReleased = true;
+  }
+
+  bleTeardownPending = false;
+  teardownDrainActive = false;
+  teardownDisconnectSent = false;
+  scanRestartPending = false;
+  valetScanActive = true;
+
+  initBLEStackAndServer(true, false);
+
+  NimBLEScan *pBLEScan = NimBLEDevice::getScan();
+  if (pBLEScan != nullptr && !ble_gap_disc_active())
+  {
+    configureScan(pBLEScan);
+    bleScanning = true;
+    if (!pBLEScan->start(BLE_SCAN_CYCLE_SEC, onBleScanComplete, true))
+    {
+      bleScanning = false;
+    }
+  }
+}
+
+void stopOwnerPassiveScanForValet()
+{
+  if (!valetScanActive)
+    return;
+  valetScanActive = false;
+  if (!blePairingMode &&
+      (bleInitialized || NimBLEDevice::getInitialized() ||
+       esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE))
+  {
+    bleTeardownPending = true;
+  }
 }
 
 void setPhoneAuthBypass(bool bypass)
@@ -1032,8 +1252,8 @@ void triggerBLERescan()
 
     Serial.println("[SECURITY] Re-starting continuous BLE scan & server...");
     bleScanning = true;
-    lastScanRefreshMs = millis();
-    if (!pBLEScan->start(0, nullptr, false))
+    scanRestartPending = false;
+    if (!pBLEScan->start(BLE_SCAN_CYCLE_SEC, onBleScanComplete, true))
     {
       Serial.println("[SECURITY] ERROR: BLE Re-scan failed to start!");
       bleScanning = false;
@@ -1045,8 +1265,7 @@ bool isBLEScanning()
 {
   if (!bleInitialized)
     return false;
-  NimBLEScan *pBLEScan = NimBLEDevice::getScan();
-  return (pBLEScan != nullptr && pBLEScan->isScanning());
+  return ble_gap_disc_active();
 }
 
 void startBLEPairingMode(unsigned long now)
@@ -1064,33 +1283,24 @@ void startBLEPairingMode(unsigned long now)
     classicBtMemReleased = true;
   }
 
+  valetScanActive = false;
   blePairingMode = true;
   blePairPendingConfirm = false;
   blePairStatus = BLE_PAIR_WAITING;
   bleTeardownPending = false;
   teardownDrainActive = false;
   teardownDisconnectSent = false;
+  scanRestartPending = false;
+  pendingAuthConnHandle = BLE_HS_CONN_HANDLE_NONE;
+  pairedConnHandle = BLE_HS_CONN_HANDLE_NONE;
 
-  if (!bleInitialized)
+  initBLEStackAndServer(false, true);
+  if (ble_gap_disc_active())
   {
-    initBLEStackAndServer(false);
+    ble_gap_disc_cancel();
   }
-  else
-  {
-    NimBLEScan *pBLEScan = NimBLEDevice::getScan();
-    if (pBLEScan != nullptr && pBLEScan->isScanning())
-    {
-      pBLEScan->stop();
-      pBLEScan->clearResults();
-    }
-    bleScanning = false;
+  bleScanning = false;
 
-    NimBLEAdvertising *pAdv = NimBLEDevice::getAdvertising();
-    if (pAdv != nullptr && !pAdv->isAdvertising())
-    {
-      pAdv->start();
-    }
-  }
   Serial.println("[SECURITY] On-demand BLE pairing mode started (advertising for PIN bonding).");
 }
 
@@ -1117,7 +1327,10 @@ BlePairingStatus getBLEPairingStatus()
 
 uint8_t getPersistedIRKCount()
 {
-  return persistedIRKCount;
+  portENTER_CRITICAL(&irkMux);
+  uint8_t c = persistedIRKCount;
+  portEXIT_CRITICAL(&irkMux);
+  return c;
 }
 
 uint8_t getMaxPersistedIRKs()

@@ -83,9 +83,9 @@ static void updateToneStateMachine(unsigned long now = 0)
   if (toneState == TONE_IDLE)
     return;
   unsigned long currentMs = (now != 0) ? now : millis();
-  if (currentMs < tonePhaseStart)
+  if ((int32_t)(currentMs - tonePhaseStart) < 0)
     currentMs = millis();
-  if (currentMs < tonePhaseStart)
+  if ((int32_t)(currentMs - tonePhaseStart) < 0)
     return;
 
   if (toneState == TONE_ON && (currentMs - tonePhaseStart >= toneOnMs))
@@ -156,7 +156,7 @@ static void processUnlockSignals(unsigned long now = 0)
     unsigned long burstDuration = unlockLastPulseTime - unlockFirstPulseTime;
     if (burstDuration <= 10000)
     {
-      if (unlockPulseCount == 6 && !phoneAuthorized && !setting_valet_mode && !isMenuActive())
+      if (unlockPulseCount == 6 && !phoneAuthorized && !isMenuActive())
       {
         setPhoneAuthBypass(!phoneAuthBypassed);
         if (phoneAuthBypassed)
@@ -261,7 +261,9 @@ static void enterPowerDownSleep()
   stopCanRxTask();
 
   // 2. Save trip stats to NVS Flash memory (safe now that Core 0 task is stopped)
+  esp_task_wdt_reset();
   saveTripDataToNVS();
+  esp_task_wdt_reset();
 
   // 3. Turn off field coil PWM and detach LEDC
   ledcWrite(0, 0);
@@ -270,6 +272,7 @@ static void enterPowerDownSleep()
   // 4. Stop TV display (I2S DMA) — must stop before deep sleep or DMA crash
   stopTVDisplay();
   delay(10); // Let DMA finish any in-flight transfer
+  esp_task_wdt_reset();
 
   if (isMenuActive())
   {
@@ -277,7 +280,9 @@ static void enterPowerDownSleep()
   }
 
   // 4.1 Ensure BLE scanner is completely shut down and reset session auth
+  esp_task_wdt_reset();
   teardownBLESecurity();
+  esp_task_wdt_reset();
   phoneAuthorized = false;
   phoneAuthBypassed = false;
   extendedSleepActive = false;
@@ -327,10 +332,11 @@ static void enterPowerDownSleep()
   delay(200);
 
   // 7.1 Activate vehicle locking relay briefly to ensure it remains locked
-  // after sleep (if auto-lock is enabled)
+  // after sleep (if auto-lock is enabled), and always drive pin LOW before holding.
+  pinMode(PIN_RELAY_LOCK, OUTPUT);
+  digitalWrite(PIN_RELAY_LOCK, LOW);
   if (setting_auto_lock)
   {
-    pinMode(PIN_RELAY_LOCK, OUTPUT);
     digitalWrite(PIN_RELAY_LOCK, HIGH); // Ground the lock wire via relay
     delay(200);                         // Ground pulse duration of 200ms
     digitalWrite(PIN_RELAY_LOCK, LOW);
@@ -433,6 +439,7 @@ void processPushStart(unsigned long now)
 
   static unsigned long buttonDownTime = 0;
   static bool buttonLongPressHandled = false;
+  static bool buttonPressedInMenu = false;
   bool btnShortPressed = false;
   bool menuOpen = isMenuActive();
 
@@ -442,6 +449,7 @@ void processPushStart(unsigned long now)
     {
       buttonDownTime = now;
       buttonLongPressHandled = false;
+      buttonPressedInMenu = menuOpen;
     }
     else if (!buttonLongPressHandled)
     {
@@ -511,7 +519,7 @@ void processPushStart(unsigned long now)
             onMenuShortPress(now);
           }
         }
-        else
+        else if (!buttonPressedInMenu)
         {
           btnShortPressed = true;
         }
@@ -519,6 +527,7 @@ void processPushStart(unsigned long now)
     }
     buttonDownTime = 0;
     buttonLongPressHandled = false;
+    buttonPressedInMenu = false;
   }
 
   static bool brakeHeldOnPress = false;
@@ -546,8 +555,12 @@ void processPushStart(unsigned long now)
 
   // Boot-lock: Lock 2 minute after booting when in ACC or IGN state
   static bool bootLockDone = false;
-  if (!bootLockDone &&
-      (currentState == STATE_ACC || currentState == STATE_IGNITION))
+  if (currentState == STATE_RUNNING)
+  {
+    bootLockDone = true;
+  }
+  else if (!bootLockDone &&
+           (currentState == STATE_ACC || currentState == STATE_IGNITION))
   {
     if (now >= 120000) // 2 minutes after booting
     {
@@ -607,15 +620,31 @@ void processPushStart(unsigned long now)
   }
 
   // Handle state transitions
+  static bool standbyBrakeCheckPending = false;
+  static unsigned long standbyBrakeCheckTime = 0;
+  static bool accBrakeCheckPending = false;
+  static unsigned long accBrakeCheckTime = 0;
+  static unsigned long zeroRpmStartTime = 0;
+
+  if (currentState != STATE_STANDBY)
+  {
+    standbyBrakeCheckPending = false;
+  }
+  if (currentState != STATE_ACC)
+  {
+    accBrakeCheckPending = false;
+  }
+  if (currentState != STATE_RUNNING)
+  {
+    zeroRpmStartTime = 0;
+  }
+
   switch (currentState)
   {
   case STATE_SLEEP:
   case STATE_STANDBY:
   {
     // Relays: ACC OFF, IGN OFF, START OFF
-    static bool standbyBrakeCheckPending = false;
-    static unsigned long standbyBrakeCheckTime = 0;
-
     if (isMenuActive())
     {
       standbyBrakeCheckPending = false;
@@ -683,9 +712,6 @@ void processPushStart(unsigned long now)
     // Relays: ACC ON, IGN OFF, START OFF (POS1)
     // Non-blocking brake check: after button press, IGN turns on
     // to let relay/optocoupler settle, then brake is read continuously during BRAKE_CHECK_SETTLE_MS window
-    static bool accBrakeCheckPending = false;
-    static unsigned long accBrakeCheckTime = 0;
-
     if (isMenuActive())
     {
       accBrakeCheckPending = false;
@@ -799,6 +825,8 @@ void processPushStart(unsigned long now)
       // Serial.println("[DEBUG] Cranking aborted: Engine start not authorized");
       setRelays(true, false, false, CRANK_OUTCOME_ABORT); // Abort cranking immediately
       currentState = STATE_ACC;
+      standbyStartTime = now;
+      stoppedToAcc = false;
       playAuthWarningTone();
       crankStage = CRANK_PRIME;
       crankStageTime = 0;
@@ -836,13 +864,22 @@ void processPushStart(unsigned long now)
       if (now - crankStageTime >= requiredPrime)
       {
         // Starter protection: If engine is still rotating/spinning down (> 50 RPM),
-        // hold in prime stage until stationary before engaging starter pinion
+        // hold in prime stage until stationary before engaging starter pinion, or abort if spin persists >= MAX_CRANK_TIME_MS
         if (isCanPacketFresh(now, lastFastPacketTime, FRONT_MCU_CAN_TIMEOUT_MS) && currentRpm > ENGINE_SPINDOWN_RPM_THRESHOLD)
         {
           if (now - crankStageTime < MAX_CRANK_TIME_MS)
           {
             break; // Hold in CRANK_PRIME with starter OFF
           }
+          setRelays(true, false, false, CRANK_OUTCOME_ABORT);
+          currentState = STATE_ACC;
+          standbyStartTime = now;
+          stoppedToAcc = false;
+          isEcoRestart = false;
+          ecoInjCutActive = false;
+          crankStage = CRANK_PRIME;
+          crankStageTime = 0;
+          break;
         }
         crankStage = CRANK_SOLENOID;
         crankStageTime = now; // Reset timer for max crank limit
@@ -915,7 +952,8 @@ void processPushStart(unsigned long now)
         standstillStartTime = 0;
       }
 
-      bool autoStopPermitted = (lastEngineStartTime != 0) &&
+      bool autoStopPermitted = isPhoneAuthorized() &&
+                               (lastEngineStartTime != 0) &&
                                (now - lastEngineStartTime >= AUTO_STOP_COOLDOWN_MS) &&
                                (temp_out >= AUTO_STOP_MIN_TEMP_C) &&
                                (temp_out <= AUTO_STOP_MAX_TEMP_C) &&
@@ -943,7 +981,6 @@ void processPushStart(unsigned long now)
     // Handle Engine Stall Safety with confirmation debounce
     // Only treat rpm==0 as stall if CAN packets are currently actively being received from Front MCU
     // and 0 RPM persists for at least ENGINE_STALL_DEBOUNCE_MS (prevents ignition cut on transient glitches/stumbles)
-    static unsigned long zeroRpmStartTime = 0;
     if (currentRpm == 0 && isCanPacketFresh(now, lastFastPacketTime, FRONT_MCU_CAN_TIMEOUT_MS))
     {
       if (zeroRpmStartTime == 0)
@@ -953,6 +990,7 @@ void processPushStart(unsigned long now)
       else if (now - zeroRpmStartTime >= ENGINE_STALL_DEBOUNCE_MS)
       {
         lastEngineStopTime = now;
+        setRelays(true, false, false);
         currentState = STATE_ACC;
         standbyStartTime = now;
         stoppedToAcc = false;
@@ -960,6 +998,7 @@ void processPushStart(unsigned long now)
         isEcoRestart = false;
         ecoInjCutActive = false;
         zeroRpmStartTime = 0;
+        break;
       }
     }
     else

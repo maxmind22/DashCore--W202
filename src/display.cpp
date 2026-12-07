@@ -54,11 +54,7 @@ void warnings(unsigned long now)
   static char lastChargeDiagStr[32] = "";
   static uint8_t lastChargeDiagColor = 0;
   static bool phoneKeyWarningDrawn = false;
-  static bool vac_leak_drawn = false;
-  static bool air_filter_drawn = false;
-  static bool idle_sw_drawn = false;
-  static bool fuel_diag_drawn = false;
-  static bool starter_alert_drawn = false;
+  static uint8_t row70DrawnId = 0;
   static bool ecoStopDrawn = false;
   static bool valetBadgeDrawn = false;
   static bool sleep6hBadgeDrawn = false;
@@ -80,11 +76,7 @@ void warnings(unsigned long now)
     lastChargeDiagStr[0] = '\0';
     lastChargeDiagColor = 0;
     phoneKeyWarningDrawn = false;
-    vac_leak_drawn = false;
-    air_filter_drawn = false;
-    idle_sw_drawn = false;
-    fuel_diag_drawn = false;
-    starter_alert_drawn = false;
+    row70DrawnId = 0;
     ecoStopDrawn = false;
     valetBadgeDrawn = false;
     sleep6hBadgeDrawn = false;
@@ -93,6 +85,26 @@ void warnings(unsigned long now)
     oil_on = true;
     temp_on = true;
   }
+
+  portENTER_CRITICAL(&dataMux);
+  unsigned long snapLastPkt = lastPacketTime;
+  unsigned long snapLastFast = lastFastPacketTime;
+  unsigned long snapLastEnv = lastEnvPacketTime;
+  unsigned long snapLastVac = lastVacPacketTime;
+  unsigned long snapLastInj = lastInjPacketTime;
+  uint16_t snapRpm = rpm;
+  int16_t snapTemp = temp_out;
+  uint8_t snapOil = oil_level_t;
+  uint8_t snapInj = injector_state;
+  uint8_t snapTh = th_switch_state;
+  float snapVac = vacuum_psi;
+  float snapBaro = baro_psi;
+  bool snapMapFault = map_sensor_fault;
+  float snapInjDuty = live_inj_duty_cycle;
+  float snapNetPulse = live_net_pulse_us;
+  uint8_t snapChargeState = charge_state;
+  ChargeDiagInfo chargeDiagSnap = lastChargeDiag;
+  portEXIT_CRITICAL(&dataMux);
   //------------------------------------------
   if (fuel_level_valid && percent <= LOW_FUEL_LEVEL && lowBlinkState && fuel_run)
   {
@@ -136,11 +148,11 @@ void warnings(unsigned long now)
   // warnings and indicators when it is unpowered (SLEEP, STANDBY, ACC) or timed out.
   bool frontMcuPowered = isCanActiveState(currentState);
   bool frontMcuFastLive = frontMcuPowered &&
-                          isCanPacketFresh(now, lastFastPacketTime, FRONT_MCU_CAN_TIMEOUT_MS);
+                          isCanPacketFresh(now, snapLastFast, FRONT_MCU_CAN_TIMEOUT_MS);
   bool frontMcuEnvLive = frontMcuPowered &&
-                         isCanPacketFresh(now, lastEnvPacketTime, FRONT_MCU_TIMEOUT_MS);
+                         isCanPacketFresh(now, snapLastEnv, FRONT_MCU_TIMEOUT_MS);
   bool frontMcuLive = frontMcuPowered &&
-                      isCanPacketFresh(now, lastPacketTime, FRONT_MCU_TIMEOUT_MS);
+                      isCanPacketFresh(now, snapLastPkt, FRONT_MCU_TIMEOUT_MS);
 
   if (!frontMcuFastLive)
   {
@@ -194,7 +206,7 @@ void warnings(unsigned long now)
   }
 
   //------------------------------------------------
-  bool lowOilActive = frontMcuEnvLive && (oil_level_t > 0);
+  bool lowOilActive = frontMcuEnvLive && (snapOil > 0);
   if (lowOilActive && lowBlinkState && priority == 0)
   {
     if (oil_on)
@@ -213,7 +225,7 @@ void warnings(unsigned long now)
     oil = false;
   }
   //------------------------------------------------
-  bool overheatActive = frontMcuEnvLive && (temp_out >= OVERHEAT_TEMP_C);
+  bool overheatActive = frontMcuEnvLive && (snapTemp >= OVERHEAT_TEMP_C);
   if (overheatActive && lowBlinkState && priority == 0)
   {
     if (temp_on)
@@ -263,7 +275,7 @@ void warnings(unsigned long now)
     tv.fillRect(WARNING_X, WARNING_Y + 34, 140, 8, 0x00);
     conn_on = true;
   }
-  bool injCutShown = frontMcuFastLive && (injector_state == 1);
+  bool injCutShown = frontMcuFastLive && (snapInj == 1);
   if (injCutShown && inj_on == true)
   {
     tv.fillCircle(10, 25, 5, 0x1C);
@@ -274,15 +286,11 @@ void warnings(unsigned long now)
     tv.fillCircle(10, 25, 5, 0x00);
     inj_on = true;
   }
-  portENTER_CRITICAL(&dataMux);
-  uint8_t local_charge_state = charge_state;
-  ChargeDiagInfo chargeDiagSnap = lastChargeDiag;
-  portEXIT_CRITICAL(&dataMux);
 
   if (priority == 0)
   {
-    uint8_t want_charge_warn = (lowBlinkState && (local_charge_state == 1 || local_charge_state == 2))
-                                   ? local_charge_state
+    uint8_t want_charge_warn = (lowBlinkState && (snapChargeState == 1 || snapChargeState == 2))
+                                   ? snapChargeState
                                    : 0;
     uint8_t cur_charge_warn = chg ? 1 : (chg2 ? 2 : 0);
 
@@ -320,27 +328,32 @@ void warnings(unsigned long now)
   static uint32_t lastChargeDiagSeq = 0;
   static ChargeDiagInfo shownChargeDiag = {};
   static unsigned long chargeDiagHoldUntilMs = 0;
+  static bool chargeDiagHoldActive = false;
 
+  bool newChargeDiagEvent = false;
   if (chargeDiagSnap.seq != lastChargeDiagSeq)
   {
     lastChargeDiagSeq = chargeDiagSnap.seq;
     shownChargeDiag = chargeDiagSnap;
+    newChargeDiagEvent = (shownChargeDiag.cause != CHARGE_DIAG_NONE);
   }
 
-  bool chargeFaultActive = (local_charge_state == 1 || local_charge_state == 2);
-  if (chargeFaultActive && shownChargeDiag.cause != CHARGE_DIAG_NONE)
+  bool chargeFaultActive = (snapChargeState == 1 || snapChargeState == 2);
+  if ((chargeFaultActive || newChargeDiagEvent) && shownChargeDiag.cause != CHARGE_DIAG_NONE)
   {
     chargeDiagHoldUntilMs = now + CHARGE_DIAG_HOLD_MS;
+    chargeDiagHoldActive = true;
   }
 
-  if (currentState == STATE_CRANKING)
+  if (currentState == STATE_CRANKING ||
+      (chargeDiagHoldActive && (int32_t)(now - chargeDiagHoldUntilMs) >= 0))
   {
-    chargeDiagHoldUntilMs = 0;
+    chargeDiagHoldActive = false;
   }
 
   bool showChargeDiag = (currentState != STATE_CRANKING) &&
                         (shownChargeDiag.cause != CHARGE_DIAG_NONE) &&
-                        (chargeFaultActive || ((int32_t)(now - chargeDiagHoldUntilMs) < 0));
+                        (chargeFaultActive || chargeDiagHoldActive);
 
   if (showChargeDiag)
   {
@@ -415,15 +428,19 @@ void warnings(unsigned long now)
   {
     if (lowBlinkState)
     {
-      tv.setCursor(WARNING_X + 25, WARNING_Y + 42);
-      tv.setTextColor(0xFF);
-      tv.setTextSize(1);
-      tv.print("NO KEY DETECTED");
-      phoneKeyWarningDrawn = true;
+      if (!phoneKeyWarningDrawn)
+      {
+        tv.setCursor(WARNING_X + 25, WARNING_Y + 42);
+        tv.setTextColor(0xFF);
+        tv.setTextSize(1);
+        tv.print("NO KEY DETECTED");
+        phoneKeyWarningDrawn = true;
+      }
     }
     else if (phoneKeyWarningDrawn)
     {
       tv.fillRect(WARNING_X + 25, WARNING_Y + 42, 100, 8, 0x00);
+      phoneKeyWarningDrawn = false;
     }
   }
   else if (phoneKeyWarningDrawn)
@@ -437,36 +454,36 @@ void warnings(unsigned long now)
   static unsigned long vac_leak_start_ms = 0;
   static bool vac_leak_active = false;
 
-  unsigned long lastVacTime = lastVacPacketTime;
   bool vac_valid = frontMcuPowered &&
-                   (lastVacTime != 0) &&
-                   isCanPacketFresh(now, lastVacTime, FRONT_MCU_TIMEOUT_MS) &&
-                   !map_sensor_fault && isBaroValid();
+                   (snapLastVac != 0) &&
+                   isCanPacketFresh(now, snapLastVac, FRONT_MCU_CAN_TIMEOUT_MS) &&
+                   !snapMapFault && isBaroValid(snapBaro);
   bool idle_conditions = (MAP_SENSOR_ENABLED &&
                           currentState == STATE_RUNNING &&
-                          rpm >= VAC_LEAK_MIN_RPM && rpm <= VAC_LEAK_MAX_RPM &&
+                          frontMcuFastLive && frontMcuEnvLive &&
+                          snapRpm >= VAC_LEAK_MIN_RPM && snapRpm <= VAC_LEAK_MAX_RPM &&
                           spd <= VAC_LEAK_MAX_SPD_KMH &&
-                          temp_out >= VAC_LEAK_MIN_TEMP_C &&
-                          th_switch_state == 1 &&
+                          snapTemp >= VAC_LEAK_MIN_TEMP_C &&
+                          snapTh == 1 &&
                           vac_valid);
 
-  float eff_vac_leak_thresh = getVacLeakThreshPsi();
-  float eff_vac_leak_clear = getVacLeakClearPsi();
+  float eff_vac_leak_thresh = getVacLeakThreshPsi(snapBaro);
+  float eff_vac_leak_clear = getVacLeakClearPsi(snapBaro);
 
   if (idle_conditions)
   {
-    if (vacuum_psi < eff_vac_leak_thresh)
+    if (snapVac < eff_vac_leak_thresh)
     {
       if (vac_leak_start_ms == 0)
       {
-        vac_leak_start_ms = now;
+        vac_leak_start_ms = (now != 0) ? now : 1;
       }
       else if (now - vac_leak_start_ms >= VAC_LEAK_PERSIST_MS)
       {
         vac_leak_active = true;
       }
     }
-    else if (vacuum_psi >= eff_vac_leak_clear)
+    else if (snapVac >= eff_vac_leak_clear || !vac_leak_active)
     {
       vac_leak_start_ms = 0;
       vac_leak_active = false;
@@ -479,54 +496,32 @@ void warnings(unsigned long now)
     vac_leak_active = false;
   }
 
-  if (vac_leak_active && priority == 0)
-  {
-    if (lowBlinkState)
-    {
-      if (!vac_leak_drawn)
-      {
-        tv.setCursor(WARNING_X + 35, WARNING_Y + 50);
-        tv.setTextColor(0xFF);
-        tv.print("CHECK VACUUM");
-        vac_leak_drawn = true;
-      }
-      // Silent visual warning only (no buzzer)
-    }
-    else if (vac_leak_drawn)
-    {
-      tv.fillRect(WARNING_X + 35, WARNING_Y + 50, 78, 8, 0x00);
-      vac_leak_drawn = false;
-    }
-  }
-  else if (vac_leak_drawn)
-  {
-    tv.fillRect(WARNING_X + 35, WARNING_Y + 50, 78, 8, 0x00);
-    vac_leak_drawn = false;
-  }
-
   // -------- Air Filter / Intake Restriction Diagnostic --------//
   // Triggers if manifold vacuum at high RPM under wide-open throttle (high inj duty) stays >= 1.8 psi
   static unsigned long air_filter_detect_start_ms = 0;
   static unsigned long air_filter_alert_until_ms = 0;
+  static bool air_filter_alert_active = false;
 
   bool high_load_wot = (MAP_SENSOR_ENABLED &&
                         currentState == STATE_RUNNING &&
-                        rpm >= AIR_FILTER_CHECK_MIN_RPM &&
-                        live_inj_duty_cycle >= AIR_FILTER_MIN_INJ_DUTY &&
-                        temp_out >= AIR_FILTER_MIN_TEMP_C &&
+                        frontMcuFastLive && frontMcuEnvLive &&
+                        snapRpm >= AIR_FILTER_CHECK_MIN_RPM &&
+                        snapInjDuty >= AIR_FILTER_MIN_INJ_DUTY &&
+                        snapTemp >= AIR_FILTER_MIN_TEMP_C &&
                         vac_valid);
 
   if (high_load_wot)
   {
-    if (vacuum_psi >= getAirFilterChokeVacPsi())
+    if (snapVac >= getAirFilterChokeVacPsi(snapBaro))
     {
       if (air_filter_detect_start_ms == 0)
       {
-        air_filter_detect_start_ms = now;
+        air_filter_detect_start_ms = (now != 0) ? now : 1;
       }
       else if (now - air_filter_detect_start_ms >= AIR_FILTER_DETECT_PERSIST_MS)
       {
         air_filter_alert_until_ms = now + AIR_FILTER_ALERT_HOLD_MS;
+        air_filter_alert_active = true;
       }
     }
     else
@@ -537,38 +532,17 @@ void warnings(unsigned long now)
   else
   {
     air_filter_detect_start_ms = 0;
-    if (!MAP_SENSOR_ENABLED || !frontMcuLive || !vac_valid || temp_out < AIR_FILTER_MIN_TEMP_C)
+    if (!MAP_SENSOR_ENABLED || !frontMcuLive || !vac_valid || snapTemp < AIR_FILTER_MIN_TEMP_C)
     {
-      air_filter_alert_until_ms = 0;
+      air_filter_alert_active = false;
     }
   }
 
-  bool air_filter_active = (now < air_filter_alert_until_ms);
-
-  if (air_filter_active && !vac_leak_active && priority == 0)
+  if (air_filter_alert_active && (int32_t)(now - air_filter_alert_until_ms) >= 0)
   {
-    if (lowBlinkState)
-    {
-      if (!air_filter_drawn)
-      {
-        tv.setCursor(WARNING_X + 20, WARNING_Y + 50);
-        tv.setTextColor(0xFF);
-        tv.print("CHECK AIR FILTER");
-        air_filter_drawn = true;
-      }
-      // Silent visual warning only (no buzzer)
-    }
-    else if (air_filter_drawn)
-    {
-      tv.fillRect(WARNING_X + 20, WARNING_Y + 50, 98, 8, 0x00);
-      air_filter_drawn = false;
-    }
+    air_filter_alert_active = false;
   }
-  else if (air_filter_drawn)
-  {
-    tv.fillRect(WARNING_X + 20, WARNING_Y + 50, 98, 8, 0x00);
-    air_filter_drawn = false;
-  }
+  bool air_filter_active = air_filter_alert_active;
 
   // -------- Idle Switch Misadjustment / Cable Stretch Diagnostic --------//
   // Detects stretched cable or misadjusted microswitch: engine is warm and idling with deep
@@ -579,25 +553,26 @@ void warnings(unsigned long now)
 
   bool idle_sw_conditions = (MAP_SENSOR_ENABLED &&
                              currentState == STATE_RUNNING &&
-                             rpm >= VAC_LEAK_MIN_RPM && rpm <= VAC_LEAK_MAX_RPM &&
+                             frontMcuFastLive && frontMcuEnvLive &&
+                             snapRpm >= VAC_LEAK_MIN_RPM && snapRpm <= VAC_LEAK_MAX_RPM &&
                              spd <= VAC_LEAK_MAX_SPD_KMH &&
-                             temp_out >= VAC_LEAK_MIN_TEMP_C &&
+                             snapTemp >= VAC_LEAK_MIN_TEMP_C &&
                              vac_valid);
 
   if (idle_sw_conditions)
   {
-    if (vacuum_psi >= getIdleConfirmVacPsi() && th_switch_state == 0)
+    if (snapVac >= getIdleConfirmVacPsi(snapBaro) && snapTh == 0)
     {
       if (idle_sw_fault_start_ms == 0)
       {
-        idle_sw_fault_start_ms = now;
+        idle_sw_fault_start_ms = (now != 0) ? now : 1;
       }
       else if (now - idle_sw_fault_start_ms >= IDLE_SW_FAULT_PERSIST_MS)
       {
         idle_sw_fault_active = true;
       }
     }
-    else if (th_switch_state == 1)
+    else if (snapTh == 1 || !idle_sw_fault_active)
     {
       idle_sw_fault_start_ms = 0;
       idle_sw_fault_active = false;
@@ -607,31 +582,6 @@ void warnings(unsigned long now)
   {
     idle_sw_fault_start_ms = 0;
     idle_sw_fault_active = false;
-  }
-
-  if (idle_sw_fault_active && !vac_leak_active && !air_filter_active && priority == 0)
-  {
-    if (lowBlinkState)
-    {
-      if (!idle_sw_drawn)
-      {
-        tv.setCursor(WARNING_X + 15, WARNING_Y + 50);
-        tv.setTextColor(0xFF);
-        tv.print("CHECK IDLE SWITCH");
-        idle_sw_drawn = true;
-      }
-      // Silent visual warning only (no buzzer)
-    }
-    else if (idle_sw_drawn)
-    {
-      tv.fillRect(WARNING_X + 15, WARNING_Y + 50, 106, 8, 0x00);
-      idle_sw_drawn = false;
-    }
-  }
-  else if (idle_sw_drawn)
-  {
-    tv.fillRect(WARNING_X + 15, WARNING_Y + 50, 106, 8, 0x00);
-    idle_sw_drawn = false;
   }
 
   // -------- Bidirectional Fuel System Diagnostic (Rich FPR Leak vs Lean Fuel Starvation) --------//
@@ -645,47 +595,48 @@ void warnings(unsigned long now)
   static uint8_t fuel_diag_fault = 0; // 0 = OK, 1 = Rich (FPR leak), 2 = Lean (Fuel pump / filter)
 
   bool fuel_diag_conditions = (currentState == STATE_RUNNING &&
-                               frontMcuLive &&
-                               rpm >= VAC_LEAK_MIN_RPM && rpm <= VAC_LEAK_MAX_RPM &&
+                               frontMcuFastLive && frontMcuEnvLive &&
+                               isCanPacketFresh(now, snapLastInj, FRONT_MCU_CAN_TIMEOUT_MS) &&
+                               snapRpm >= VAC_LEAK_MIN_RPM && snapRpm <= VAC_LEAK_MAX_RPM &&
                                spd <= VAC_LEAK_MAX_SPD_KMH &&
-                               temp_out >= FPR_LEAK_MIN_TEMP_C &&
-                               th_switch_state == 1 &&
-                               injector_state == 0 &&
-                               (!MAP_SENSOR_ENABLED || (vac_valid && vacuum_psi >= getIdleConfirmVacPsi())));
+                               snapTemp >= FPR_LEAK_MIN_TEMP_C &&
+                               snapTh == 1 &&
+                               snapInj == 0 &&
+                               (!MAP_SENSOR_ENABLED || (vac_valid && snapVac >= getIdleConfirmVacPsi(snapBaro))));
 
   if (fuel_diag_conditions)
   {
     // Rich Check: Abnormally low pulse width (< 1350us)
-    if (live_net_pulse_us > 400.0f && live_net_pulse_us < FPR_LEAK_MAX_PULSE_US)
+    if (snapNetPulse > 400.0f && snapNetPulse < FPR_LEAK_MAX_PULSE_US)
     {
       if (fuel_diag_rich_start_ms == 0)
       {
-        fuel_diag_rich_start_ms = now;
+        fuel_diag_rich_start_ms = (now != 0) ? now : 1;
       }
       else if (now - fuel_diag_rich_start_ms >= FPR_LEAK_DETECT_PERSIST_MS)
       {
         fuel_diag_fault = 1;
       }
     }
-    else if (live_net_pulse_us >= (FPR_LEAK_MAX_PULSE_US + 200.0f))
+    else if (snapNetPulse >= (FPR_LEAK_MAX_PULSE_US + 200.0f) || fuel_diag_fault != 1)
     {
       fuel_diag_rich_start_ms = 0;
       if (fuel_diag_fault == 1) fuel_diag_fault = 0;
     }
 
     // Lean Check: Abnormally high pulse width (> 6000us / 6ms)
-    if (live_net_pulse_us > FUEL_STARV_MIN_PULSE_US)
+    if (snapNetPulse > FUEL_STARV_MIN_PULSE_US)
     {
       if (fuel_diag_lean_start_ms == 0)
       {
-        fuel_diag_lean_start_ms = now;
+        fuel_diag_lean_start_ms = (now != 0) ? now : 1;
       }
       else if (now - fuel_diag_lean_start_ms >= FPR_LEAK_DETECT_PERSIST_MS)
       {
         fuel_diag_fault = 2;
       }
     }
-    else if (live_net_pulse_us <= (FUEL_STARV_MIN_PULSE_US - 200.0f))
+    else if (snapNetPulse <= (FUEL_STARV_MIN_PULSE_US - 200.0f) || fuel_diag_fault != 2)
     {
       fuel_diag_lean_start_ms = 0;
       if (fuel_diag_fault == 2) fuel_diag_fault = 0;
@@ -695,42 +646,10 @@ void warnings(unsigned long now)
   {
     fuel_diag_rich_start_ms = 0;
     fuel_diag_lean_start_ms = 0;
-    if (!frontMcuLive || temp_out < FPR_LEAK_MIN_TEMP_C)
+    if (!frontMcuLive || !frontMcuEnvLive || snapTemp < FPR_LEAK_MIN_TEMP_C)
     {
       fuel_diag_fault = 0;
     }
-  }
-
-  if (fuel_diag_fault > 0 && !vac_leak_active && !air_filter_active && !idle_sw_fault_active && priority == 0)
-  {
-    if (lowBlinkState)
-    {
-      if (!fuel_diag_drawn)
-      {
-        tv.setCursor(WARNING_X + 22, WARNING_Y + 50);
-        tv.setTextColor(0xFF);
-        if (fuel_diag_fault == 1)
-        {
-          tv.print("CHECK FPR LEAK");
-        }
-        else
-        {
-          tv.print("CHECK FUEL PUMP");
-        }
-        fuel_diag_drawn = true;
-      }
-      buzzer_state = 1;
-    }
-    else if (fuel_diag_drawn)
-    {
-      tv.fillRect(WARNING_X + 20, WARNING_Y + 50, 96, 8, 0x00);
-      fuel_diag_drawn = false;
-    }
-  }
-  else if (fuel_diag_drawn)
-  {
-    tv.fillRect(WARNING_X + 20, WARNING_Y + 50, 96, 8, 0x00);
-    fuel_diag_drawn = false;
   }
 
   // -------- Starter Motor Degradation Warning --------//
@@ -742,52 +661,91 @@ void warnings(unsigned long now)
                               ((int32_t)(now - starterAlertStartMs) >= 0) &&
                               ((int32_t)(now - starterAlertUntilMs) < 0);
 
-  if (starter_alert_active && !vac_leak_active && !air_filter_active &&
-      !idle_sw_fault_active && fuel_diag_fault == 0 && priority == 0)
+  // -------- Unified Row-70 (WARNING_Y + 50) Mutual-Exclusion Renderer --------//
+  uint8_t wantRow70Id = 0;
+  if (lowBlinkState && priority == 0)
   {
-    if (lowBlinkState)
-    {
-      if (!starter_alert_drawn)
-      {
-        tv.setTextColor(0xE0); // Red in 8-bit palette
-        switch (activeStarterAlert)
-        {
-        case STARTER_FAULT_HIGH_RES:
-          tv.setCursor(WARNING_X + 20, WARNING_Y + 50);
-          tv.print("STARTER CONTACTS");
-          break;
-        case STARTER_FAULT_HIGH_DRAG:
-          tv.setCursor(WARNING_X + 15, WARNING_Y + 50);
-          tv.print("STARTER HIGH DRAG");
-          break;
-        case STARTER_FAULT_SOLENOID:
-          tv.setCursor(WARNING_X + 26, WARNING_Y + 50);
-          tv.print("SOLENOID DELAY");
-          break;
-        case STARTER_FAULT_NO_CRANK:
-          tv.setCursor(WARNING_X + 20, WARNING_Y + 50);
-          tv.print("STARTER NO CRANK");
-          break;
-        case STARTER_FAULT_SLIP:
-          tv.setCursor(WARNING_X + 20, WARNING_Y + 50);
-          tv.print("STARTER SLIPPING");
-          break;
-        default:
-          break;
-        }
-        starter_alert_drawn = true;
-      }
-    }
-    else if (starter_alert_drawn)
-    {
-      tv.fillRect(WARNING_X + 15, WARNING_Y + 50, 108, 8, 0x00);
-      starter_alert_drawn = false;
-    }
+    if (vac_leak_active)
+      wantRow70Id = 1;
+    else if (air_filter_active)
+      wantRow70Id = 2;
+    else if (idle_sw_fault_active)
+      wantRow70Id = 3;
+    else if (fuel_diag_fault == 1)
+      wantRow70Id = 4;
+    else if (fuel_diag_fault == 2)
+      wantRow70Id = 5;
+    else if (starter_alert_active && activeStarterAlert >= STARTER_FAULT_HIGH_RES && activeStarterAlert <= STARTER_FAULT_SLIP)
+      wantRow70Id = (uint8_t)(5 + activeStarterAlert);
   }
-  else if (starter_alert_drawn)
+
+  if (wantRow70Id == 4 || wantRow70Id == 5)
   {
-    tv.fillRect(WARNING_X + 15, WARNING_Y + 50, 108, 8, 0x00);
-    starter_alert_drawn = false;
+    buzzer_state = 1;
+  }
+
+  if (wantRow70Id != row70DrawnId)
+  {
+    if (row70DrawnId != 0)
+    {
+      tv.fillRect(WARNING_X + 15, WARNING_Y + 50, 114, 8, 0x00);
+    }
+    switch (wantRow70Id)
+    {
+    case 1:
+      tv.setCursor(WARNING_X + 35, WARNING_Y + 50);
+      tv.setTextColor(0xFF);
+      tv.print("CHECK VACUUM");
+      break;
+    case 2:
+      tv.setCursor(WARNING_X + 20, WARNING_Y + 50);
+      tv.setTextColor(0xFF);
+      tv.print("CHECK AIR FILTER");
+      break;
+    case 3:
+      tv.setCursor(WARNING_X + 15, WARNING_Y + 50);
+      tv.setTextColor(0xFF);
+      tv.print("CHECK IDLE SWITCH");
+      break;
+    case 4:
+      tv.setCursor(WARNING_X + 22, WARNING_Y + 50);
+      tv.setTextColor(0xFF);
+      tv.print("CHECK FPR LEAK");
+      break;
+    case 5:
+      tv.setCursor(WARNING_X + 22, WARNING_Y + 50);
+      tv.setTextColor(0xFF);
+      tv.print("CHECK FUEL PUMP");
+      break;
+    case 6:
+      tv.setCursor(WARNING_X + 20, WARNING_Y + 50);
+      tv.setTextColor(0xE0);
+      tv.print("STARTER CONTACTS");
+      break;
+    case 7:
+      tv.setCursor(WARNING_X + 15, WARNING_Y + 50);
+      tv.setTextColor(0xE0);
+      tv.print("STARTER HIGH DRAG");
+      break;
+    case 8:
+      tv.setCursor(WARNING_X + 26, WARNING_Y + 50);
+      tv.setTextColor(0xE0);
+      tv.print("SOLENOID DELAY");
+      break;
+    case 9:
+      tv.setCursor(WARNING_X + 20, WARNING_Y + 50);
+      tv.setTextColor(0xE0);
+      tv.print("STARTER NO CRANK");
+      break;
+    case 10:
+      tv.setCursor(WARNING_X + 20, WARNING_Y + 50);
+      tv.setTextColor(0xE0);
+      tv.print("STARTER SLIPPING");
+      break;
+    default:
+      break;
+    }
+    row70DrawnId = wantRow70Id;
   }
 
   // -------- Auto Start-Stop Active Indicator --------//
@@ -846,7 +804,7 @@ void warnings(unsigned long now)
   // -------- ECO Open-Loop Enrichment Pulsing Warning Beep --------//
   static unsigned long eco_beep_timer = 0;
   static bool eco_beep_state = false;
-  if (eco_beep_active)
+  if (eco_beep_active && priority == 0)
   {
     unsigned long interval = eco_beep_state ? ECO_BEEP_ON_MS : ECO_BEEP_OFF_MS;
     if (now - eco_beep_timer >= interval)

@@ -105,7 +105,8 @@ void loadTripDataFromNVS() {
   total_fuel_liters = sanitizeTripValue(total_fuel_liters);
   total_distance_km = sanitizeTripValue(total_distance_km);
   total_fuel_saved_liters = sanitizeTripValue(total_fuel_saved_liters);
-  if (isnan(compounded_r_int) || compounded_r_int < 0.0f)
+  if (isnan(compounded_r_int) || isinf(compounded_r_int) ||
+      compounded_r_int < 0.0f || compounded_r_int > 100.0f)
     compounded_r_int = 0.0f;
   if (isnan(starter_base_r_mohm) || isinf(starter_base_r_mohm) ||
       starter_base_r_mohm < STARTER_R_MIN_VALID_MOHM ||
@@ -158,6 +159,9 @@ void saveTripDataToNVS() {
   bool cl_learned = cl_baseline_learned;
   portEXIT_CRITICAL(&dataMux);
 
+  if (esp_task_wdt_status(nullptr) == ESP_OK) {
+    esp_task_wdt_reset();
+  }
   Preferences prefs;
   prefs.begin("trip_data", false);
   prefs.putDouble("fuel_d", total_fuel_liters);
@@ -178,6 +182,9 @@ void saveTripDataToNVS() {
   prefs.putUChar("str_strk", starter_degrade_strikes);
   prefs.putUChar("str_flt", (starter_fault_code <= STARTER_FAULT_SOLENOID) ? starter_fault_code : STARTER_OK);
   prefs.end();
+  if (esp_task_wdt_status(nullptr) == ESP_OK) {
+    esp_task_wdt_reset();
+  }
 }
 
 float getInjectorDeadTime(float voltage) {
