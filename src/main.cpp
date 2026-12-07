@@ -203,11 +203,13 @@ void loop()
     lastCanSendTimeMs = now;
   }
 
+  bool bootScreenCleared = false;
   if (!isMenuActive() && last_clear < 6)
   {
     tv.fillScreen(0x00);
     drawStaticGauge();
     last_clear++;
+    bootScreenCleared = true;
   }
 
   // Show abnormal reset reason (if any) for 30 s once the initial screen clears are done
@@ -269,6 +271,7 @@ void loop()
   float local_current_A_filtered = current_A_filtered;
   portEXIT_CRITICAL(&dataMux);
 
+  bool fuelJustBecameValid = false;
   if (local_ads_fuel < 24500 && local_ads_fuel > 800)
   {
     raw = local_ads_fuel;
@@ -277,6 +280,7 @@ void loop()
       smoothVal = (float)raw;
       lastValue = raw;
       fuel_level_valid = true;
+      fuelJustBecameValid = true;
     }
   }
 
@@ -381,23 +385,30 @@ void loop()
   static bool hudForceRpmRedraw = false;
   static bool hudForceFuelRedraw = false;
   static bool forceHudCacheReset = false;
-  if (menuClosedNow)
+  if (menuClosedNow || (bootScreenCleared && !menuOpen))
   {
-    tv.fillScreen(0x00);
-    drawStaticGauge();
+    if (menuClosedNow)
+    {
+      tv.fillScreen(0x00);
+      drawStaticGauge();
+      resetPrintTime = 0;
+      if (abnormalResetLabel != nullptr)
+      {
+        resetLabelShownAt = 0;
+      }
+    }
     resetWarningsDisplayCache();
     last_spd = -1;
     last_v = -1;
     last_t = -1;
-    resetPrintTime = 0;
-    if (abnormalResetLabel != nullptr)
-    {
-      resetLabelShownAt = 0;
-    }
     hudForceMetricsRedraw = true;
     hudForceRpmRedraw = true;
     hudForceFuelRedraw = true;
     forceHudCacheReset = true;
+  }
+  if (fuelJustBecameValid)
+  {
+    hudForceFuelRedraw = true;
   }
 
   if (!menuOpen && (spd != last_spd || lastTime == 0))
@@ -986,19 +997,24 @@ void loop()
   }
 
   static int last_temp_disp = -1;
+  static int last_fuel_disp = -1;
   if (last_clear < 6 || forceHudCacheReset)
   {
     last_temp_disp = -1;
+    last_fuel_disp = -1;
   }
   forceHudCacheReset = false;
 
   if (!menuOpen && (doFuelCompute || hudForceFuelRedraw))
   {
-    int16_t fill = (int16_t)map(percent, 0, 100, 0, FUEL_HEIGHT - 4); // ----------for fuel gauge
+    int16_t fill = fuel_level_valid
+                       ? (int16_t)map(percent, 0, 100, 0, FUEL_HEIGHT - 4)
+                       : 0; // ----------for fuel gauge
     fill = constrain(fill, 0, FUEL_HEIGHT - 4);
     int16_t v = FUEL_HEIGHT - 2 + FUEL_Y - fill;
     uint8_t fuel_color = (percent <= LOW_FUEL_LEVEL) ? 0xE0 : 0xFF;
-    if (last_v != v || last_v == -1)
+    int fuel_disp_key = fuel_level_valid ? (int)percent : -2; // -2 = "---" until first valid fuel sample
+    if (last_v != v || last_fuel_disp != fuel_disp_key || last_v == -1)
     {
       tv.fillRect(FUEL_X + 2, FUEL_Y + 2, FUEL_WIDTH - 4, v - (FUEL_Y + 2),
                   0x00);
@@ -1008,8 +1024,16 @@ void loop()
           0xFF,
           0x00); // White text on black background to erase old digits cleanly
       char buf[4];
-      snprintf(buf, sizeof(buf), "%3u", (unsigned)percent);
+      if (fuel_level_valid)
+      {
+        snprintf(buf, sizeof(buf), "%3u", (unsigned)percent);
+      }
+      else
+      {
+        snprintf(buf, sizeof(buf), "---");
+      }
       tv.print(buf);
+      last_fuel_disp = fuel_disp_key;
     }
 
     //--------------------------------------------------------------------------
