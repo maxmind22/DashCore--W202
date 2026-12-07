@@ -69,6 +69,7 @@ void warnings(unsigned long now)
     fuel = false;
     cool = false;
     speed_on = true;
+    priority = 0;
     oil = false;
     hot = false;
     conn_on = true;

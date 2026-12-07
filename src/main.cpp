@@ -214,19 +214,28 @@ void loop()
 
   // Show abnormal reset reason (if any) for 30 s once the initial screen clears are done
   static unsigned long resetLabelShownAt = 0;
+  static bool resetLabelDrawn = false;
   if (!isMenuActive() && abnormalResetLabel != nullptr && last_clear >= 6)
   {
     if (resetLabelShownAt == 0)
     {
+      resetLabelShownAt = (now != 0) ? now : 1;
+    }
+    if (now - resetLabelShownAt >= 30000)
+    {
+      if (resetLabelDrawn)
+      {
+        tv.fillRect(5, 70, 6 * 12, 8, 0x00);
+        resetLabelDrawn = false;
+      }
+      abnormalResetLabel = nullptr;
+    }
+    else if (!resetLabelDrawn)
+    {
       tv.setCursor(5, 70);
       tv.setTextColor(0xE0, 0x00);
       tv.print(abnormalResetLabel);
-      resetLabelShownAt = (now != 0) ? now : 1;
-    }
-    else if (now - resetLabelShownAt >= 30000)
-    {
-      tv.fillRect(5, 70, 6 * 12, 8, 0x00);
-      abnormalResetLabel = nullptr;
+      resetLabelDrawn = true;
     }
   }
 
@@ -392,10 +401,7 @@ void loop()
       tv.fillScreen(0x00);
       drawStaticGauge();
       resetPrintTime = 0;
-      if (abnormalResetLabel != nullptr)
-      {
-        resetLabelShownAt = 0;
-      }
+      resetLabelDrawn = false;
     }
     resetWarningsDisplayCache();
     last_spd = -1;
@@ -531,7 +537,7 @@ void loop()
     }
     else
     {
-      snprintf(bufVac, sizeof(bufVac), "VAC: --- ");
+      snprintf(bufVac, sizeof(bufVac), "VAC: ---   ");
     }
     if (strcmp(bufVac, last_bufVac) != 0 || !vac_drawn)
     {
@@ -1004,6 +1010,11 @@ void loop()
     last_fuel_disp = -1;
   }
   forceHudCacheReset = false;
+
+  if (session_distance_km <= 0.001)
+  {
+    last_avg_l_100km = 0.0f;
+  }
 
   if (!menuOpen && (doFuelCompute || hudForceFuelRedraw))
   {
