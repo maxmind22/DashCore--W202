@@ -27,7 +27,7 @@ bool isOwnerAuthenticated();
 void startOwnerPassiveScanForValet();
 void stopOwnerPassiveScanForValet();
 
-// Emergency bypass control (undisclosed central unlock sequence)
+// Emergency bypass control
 void setPhoneAuthBypass(bool bypass);
 
 // Trigger on-demand quick BLE scan (e.g. on start button press if phone not yet found)

@@ -31,3 +31,6 @@ static const uint8_t BLE_AUTHORIZED_IRKS[][16] = {
      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00} // Replace with actual 16-byte IRK
 };
 static const size_t NUM_AUTHORIZED_IRKS = sizeof(BLE_AUTHORIZED_IRKS) / sizeof(BLE_AUTHORIZED_IRKS[0]);
+
+// 5. Emergency Immobilizer Bypass (0 = disabled)
+#define IMMO_BYPASS 0

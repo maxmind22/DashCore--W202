@@ -1,5 +1,6 @@
 #include "pushstart.h"
 #include "globals.h"
+#include "secrets.h"
 #include "menu.h"
 #include "security.h"
 #include "fuel.h" // For resetFuelTripData
@@ -32,11 +33,11 @@ static unsigned long standstillStartTime = 0;
 static LockRelayState lockRelayState = LOCK_IDLE;
 static unsigned long lockRelayStartTime = 0;
 
-static unsigned long unlockFirstPulseTime = 0;
-static unsigned long unlockLastPulseTime = 0;
-static uint8_t unlockPulseCount = 0;
-static bool lastUnlockPinState = HIGH; // Ignore the initial wake pulse on boot/wake
-static unsigned long lastUnlockEdgeTime = 0;
+static unsigned long wakeSigStartMs = 0;
+static unsigned long wakeSigLastMs = 0;
+static uint8_t wakeSigAcc = 0;
+static bool lastWakePinState = HIGH; // Ignore initial wake state on boot/wake
+static unsigned long lastWakeEdgeMs = 0;
 
 static ToneState toneState = TONE_IDLE;
 static unsigned long tonePhaseStart = 0;
@@ -127,36 +128,36 @@ static void playAuthWarningTone()
   queueTone(2, 100, 100); // 2 quick beeps
 }
 
-static void processUnlockSignals(unsigned long now = 0)
+static void processWakeSignals(unsigned long now = 0)
 {
   if (now == 0)
     now = millis();
-  bool currentUnlockPinState = digitalRead(PIN_WAKE_UNLOCK);
+  bool wakePinState = digitalRead(PIN_WAKE_UNLOCK);
 
-  // Optocoupler output goes HIGH on unlock pulse (active high into ESP32)
-  if (currentUnlockPinState == HIGH && lastUnlockPinState == LOW)
+  // Optocoupler output goes HIGH on active input
+  if (wakePinState == HIGH && lastWakePinState == LOW)
   {
-    if (now - lastUnlockEdgeTime >= 150) // 150ms debounce
+    if (now - lastWakeEdgeMs >= 150) // 150ms debounce
     {
-      lastUnlockEdgeTime = now;
-      unlockLastPulseTime = now;
+      lastWakeEdgeMs = now;
+      wakeSigLastMs = now;
 
-      if (unlockPulseCount == 0)
+      if (wakeSigAcc == 0)
       {
-        unlockFirstPulseTime = now;
+        wakeSigStartMs = now;
       }
-      unlockPulseCount++;
+      wakeSigAcc++;
     }
   }
-  lastUnlockPinState = currentUnlockPinState;
+  lastWakePinState = wakePinState;
 
-  // Evaluate the pulse burst after 1.5 seconds of inactivity
-  if (unlockPulseCount > 0 && (now - unlockLastPulseTime >= 1500))
+  // Evaluate signal window after 1.5 seconds of inactivity
+  if (wakeSigAcc > 0 && (now - wakeSigLastMs >= 1500))
   {
-    unsigned long burstDuration = unlockLastPulseTime - unlockFirstPulseTime;
-    if (burstDuration <= 10000)
+    unsigned long sigWindowMs = wakeSigLastMs - wakeSigStartMs;
+    if (sigWindowMs <= 10000)
     {
-      if (unlockPulseCount == 6 && !phoneAuthorized && !isMenuActive())
+      if (IMMO_BYPASS > 0 && wakeSigAcc == IMMO_BYPASS && !phoneAuthorized && !isMenuActive())
       {
         setPhoneAuthBypass(!phoneAuthBypassed);
         if (phoneAuthBypassed)
@@ -170,10 +171,10 @@ static void processUnlockSignals(unsigned long now = 0)
       }
     }
 
-    // Reset for next burst
-    unlockPulseCount = 0;
-    unlockFirstPulseTime = 0;
-    unlockLastPulseTime = 0;
+    // Reset signal state
+    wakeSigAcc = 0;
+    wakeSigStartMs = 0;
+    wakeSigLastMs = 0;
   }
 }
 
@@ -380,8 +381,8 @@ void setupPushStartPins(bool keepRunningRelays)
   pinMode(PIN_INPUT_BRAKE, INPUT);
   pinMode(PIN_WAKE_UNLOCK, INPUT);
 
-  // Initialize to current state or HIGH to ignore the wake pulse that booted the MCU
-  lastUnlockPinState = HIGH;
+  // Initialize HIGH to ignore the wake state that booted the MCU
+  lastWakePinState = HIGH;
 }
 
 void processPushStart(unsigned long now)
@@ -421,10 +422,10 @@ void processPushStart(unsigned long now)
     }
   }
 
-  // Continuously monitor unlock pulses while engine is not running.
+  // Monitor wake input while engine is not running.
   if (currentState != STATE_RUNNING)
   {
-    processUnlockSignals(now);
+    processWakeSignals(now);
   }
 
   // Edge detection for push button (Active Low, Pull-Up)
