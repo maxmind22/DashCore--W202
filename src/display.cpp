@@ -9,7 +9,8 @@ static bool cool = false;
 static bool speed_on = true;
 static bool oil = false;
 static bool hot = false;
-static bool conn_on = true;
+static uint8_t frontMcuRowDrawn = 0;
+static uint16_t frontMcuResetDrawnCount = 0;
 static bool inj_on = true;
 static bool chg = false;
 static bool chg2 = false;
@@ -68,7 +69,8 @@ void warnings(unsigned long now)
     priority = 0;
     oil = false;
     hot = false;
-    conn_on = true;
+    frontMcuRowDrawn = 0;
+    frontMcuResetDrawnCount = 0;
     inj_on = true;
     chg = false;
     chg2 = false;
@@ -104,6 +106,8 @@ void warnings(unsigned long now)
   float snapNetPulse = live_net_pulse_us;
   uint8_t snapChargeState = charge_state;
   ChargeDiagInfo chargeDiagSnap = lastChargeDiag;
+  uint16_t snapFrontResetCount = front_mcu_reset_count;
+  unsigned long snapLastFrontResetMs = last_front_mcu_reset_ms;
   portEXIT_CRITICAL(&dataMux);
   //------------------------------------------
   if (fuel_level_valid && percent <= LOW_FUEL_LEVEL && lowBlinkState && fuel_run)
@@ -261,19 +265,44 @@ void warnings(unsigned long now)
       ((now - canDiagActiveSince) >= FRONT_MCU_TIMEOUT_MS) &&
       !frontMcuLive;
 
-  if (frontMcuDisconnected &&
-      conn_on)
-  { // -----connection check--------------
-    tv.setCursor(WARNING_X, WARNING_Y + 34);
-    tv.setTextColor(0xFF);
-    tv.print("Front MCU Disconnected");
-    conn_on = false;
-    spd = 0;
-  }
-  else if (!frontMcuDisconnected && conn_on == false)
+  bool frontMcuResetAlert =
+      frontMcuPowered &&
+      (snapFrontResetCount > 0) &&
+      (snapLastFrontResetMs != 0) &&
+      ((int32_t)(now - snapLastFrontResetMs) < (int32_t)FRONT_MCU_RESET_HOLD_MS);
+
+  uint8_t wantFrontMcuRow = frontMcuDisconnected ? 1 : (frontMcuResetAlert ? 2 : 0);
+  if (wantFrontMcuRow != frontMcuRowDrawn ||
+      (wantFrontMcuRow == 2 && snapFrontResetCount != frontMcuResetDrawnCount))
   {
     tv.fillRect(WARNING_X, WARNING_Y + 34, 140, 8, 0x00);
-    conn_on = true;
+    if (wantFrontMcuRow == 1)
+    {
+      tv.setCursor(WARNING_X, WARNING_Y + 34);
+      tv.setTextColor(0xFF);
+      tv.print("Front MCU Disconnected");
+      spd = 0;
+    }
+    else if (wantFrontMcuRow == 2)
+    {
+      char rstBuf[24];
+      int16_t rstX = WARNING_X + 25;
+      if (snapFrontResetCount == 1)
+      {
+        snprintf(rstBuf, sizeof(rstBuf), "FRONT MCU RESET");
+      }
+      else
+      {
+        snprintf(rstBuf, sizeof(rstBuf), "FRONT MCU RESET #%u", (unsigned)snapFrontResetCount);
+        rstX = WARNING_X + 16;
+      }
+      tv.setCursor(rstX, WARNING_Y + 34);
+      tv.setTextColor(0xFC);
+      tv.setTextSize(1);
+      tv.print(rstBuf);
+      frontMcuResetDrawnCount = snapFrontResetCount;
+    }
+    frontMcuRowDrawn = wantFrontMcuRow;
   }
   bool injCutShown = frontMcuFastLive && (snapInj == 1);
   if (injCutShown && inj_on == true)

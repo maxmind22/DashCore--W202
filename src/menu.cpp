@@ -669,6 +669,10 @@ static void renderDiagnosticsScreen(unsigned long now)
     float clBaseSnap = cl_inj_us_per_psi;
     bool clLearnedSnap = cl_baseline_learned;
     unsigned long lastPktSnap = lastPacketTime;
+    uint16_t rpmSnap = rpm;
+    uint32_t canDropSnap = can_rx_dropped_frames;
+    uint32_t canDupSnap = can_rx_duplicate_frames;
+    uint16_t frontRstSnap = front_mcu_reset_count;
     portEXIT_CRITICAL(&dataMux);
 
     char line[40];
@@ -772,17 +776,49 @@ static void renderDiagnosticsScreen(unsigned long now)
     // 9. CAN link status
     if (!canActive)
     {
-      snprintf(line, sizeof(line), "CAN : OFF (%s)", getStateTag());
-      drawDiagLine(8, line, COLOR_GRAY);
+      if (frontRstSnap > 0)
+      {
+        snprintf(line, sizeof(line), "CAN : OFF(%s) D:%lu R:%lu RST:%u",
+                 getStateTag(), (unsigned long)canDropSnap, (unsigned long)canDupSnap,
+                 (unsigned)frontRstSnap);
+        drawDiagLine(8, line, COLOR_YELLOW);
+      }
+      else
+      {
+        snprintf(line, sizeof(line), "CAN : OFF (%s) D:%lu R:%lu",
+                 getStateTag(), (unsigned long)canDropSnap, (unsigned long)canDupSnap);
+        drawDiagLine(8, line, COLOR_GRAY);
+      }
     }
     else if (isCanPacketFresh(now, lastPktSnap, FRONT_MCU_TIMEOUT_MS))
     {
-      snprintf(line, sizeof(line), "CAN : LIVE (RPM:%u)", (unsigned)rpm);
-      drawDiagLine(8, line, COLOR_GREEN);
+      if (frontRstSnap > 0)
+      {
+        snprintf(line, sizeof(line), "CAN : LIVE %u D:%lu R:%lu RST:%u",
+                 (unsigned)rpmSnap, (unsigned long)canDropSnap, (unsigned long)canDupSnap,
+                 (unsigned)frontRstSnap);
+        drawDiagLine(8, line, COLOR_YELLOW);
+      }
+      else
+      {
+        snprintf(line, sizeof(line), "CAN : LIVE RPM:%u D:%lu R:%lu",
+                 (unsigned)rpmSnap, (unsigned long)canDropSnap, (unsigned long)canDupSnap);
+        drawDiagLine(8, line, COLOR_GREEN);
+      }
     }
     else
     {
-      snprintf(line, sizeof(line), "CAN : TIMEOUT");
+      if (frontRstSnap > 0)
+      {
+        snprintf(line, sizeof(line), "CAN : TIMEOUT D:%lu R:%lu RST:%u",
+                 (unsigned long)canDropSnap, (unsigned long)canDupSnap,
+                 (unsigned)frontRstSnap);
+      }
+      else
+      {
+        snprintf(line, sizeof(line), "CAN : TIMEOUT D:%lu R:%lu",
+                 (unsigned long)canDropSnap, (unsigned long)canDupSnap);
+      }
       drawDiagLine(8, line, COLOR_RED);
     }
   }

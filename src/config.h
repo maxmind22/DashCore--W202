@@ -31,6 +31,13 @@
 #define CAN_STALE_REINIT_MS 2000 // No RX for this long in POS2/driving -> link considered stale
 #define CAN_REINIT_INTERVAL_MS 1000 // Re-init rate when controller is BUS_OFF/STOPPED (real fault)
 #define CAN_STALE_REINIT_INTERVAL_MS 5000 // Fallback re-init rate if link stays silent in POS2/driving
+#define CAN_02_INTERVAL_MS 20UL           // Front MCU 50 Hz 0x02 nominal transmit period
+#define CAN_05_INTERVAL_MS 20UL           // Front MCU 50 Hz 0x05 nominal transmit period
+#define CAN_06_INTERVAL_MS 100UL          // Front MCU 10 Hz 0x06 nominal transmit period
+#define CAN_02_MAX_INTEGRATION_DT_MS 200UL // Max dt integrated across dropped 0x02 frames
+#define CAN_05_MAX_RATE_DT_MS 250UL        // Max dt across dropped 0x05 frames for dMAP/dt
+#define CAN_SEQ_MAX_GAP 60U                // Max forward uint8_t sequence jump counted as dropped frames
+#define FRONT_MCU_RESET_HOLD_MS 30000UL    // Hold "FRONT MCU RESET" HUD alert for 30 s
 
 // --- Alternator Regulator Constants ---
 #define REGULATOR_V_TARGET 13.60f           // LiFePO4 safe full absorption voltage (3.40V/cell)

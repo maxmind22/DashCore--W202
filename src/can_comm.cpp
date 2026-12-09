@@ -4,6 +4,7 @@
 #include <driver/gpio.h>
 #include <driver/twai.h>
 #include <esp_task_wdt.h>
+#include <math.h>
 
 // ============================================================================
 // ESP32 TWAI (built-in CAN 2.0B controller) + SN65HVD230 transceiver
@@ -235,7 +236,34 @@ static uint32_t last_rx_inj_time_us = 0;
 static uint16_t last_rx_inj_pulses = 0;
 static uint16_t last_rx_spd_pulses = 0;
 
-static unsigned long last_02_rx_time = 0;
+enum CanSeqStatus : uint8_t
+{
+  CAN_SEQ_SYNC = 0,
+  CAN_SEQ_OK = 1,
+  CAN_SEQ_DROPPED = 2,
+  CAN_SEQ_DUPLICATE = 3
+};
+
+struct CanSeqTracker
+{
+  bool synced;
+  uint8_t last_seq;
+  unsigned long last_rx_ms;
+};
+
+static CanSeqTracker seq02 = {};
+static CanSeqTracker seq05 = {};
+static CanSeqTracker seq06 = {};
+static uint16_t prev_02_rpm = 0;
+static uint8_t prev_02_eco_cut = 0;
+static uint8_t established_02_frames = 0;
+static uint8_t established_06_frames = 0;
+static bool front_mcu_established = false;
+static unsigned long reset_cand_fast_ms = 0;
+static bool reset_cand_fast_sync = false;
+static unsigned long reset_cand_06_ms = 0;
+static bool reset_cand_06_sync = false;
+static unsigned long last_front_reset_detect_ms = 0;
 static bool inj_04_synced = false;
 static unsigned long last_04_rx_time = 0;
 // Time the injector snapshot last advanced. The Front MCU re-sends the previous snapshot
@@ -243,10 +271,124 @@ static unsigned long last_04_rx_time = 0;
 // delta = 0 and the next delta then spans several 50 ms intervals.
 static unsigned long last_inj_change_time = 0;
 static float prev_05_map_psi = 0.0f;
-static unsigned long prev_05_map_time_ms = 0;
+static bool prev_05_map_valid = false;
 static float map_rate_psi_per_s = 0.0f;
 static uint16_t cl_init_learn_samples = 0;
 static uint16_t cl_session_learn_samples = 0;
+
+static CanSeqStatus evaluateCanSeq(CanSeqTracker &tracker, uint8_t rx_seq, unsigned long rxNow,
+                                   uint32_t timeoutMs, uint8_t &out_delta, uint32_t &out_dropped)
+{
+  out_delta = 0;
+  out_dropped = 0;
+
+  if (!tracker.synced)
+  {
+    tracker.synced = true;
+    tracker.last_seq = rx_seq;
+    tracker.last_rx_ms = rxNow;
+    return CAN_SEQ_SYNC;
+  }
+
+  uint8_t delta = (uint8_t)(rx_seq - tracker.last_seq);
+  if (delta == 0)
+  {
+    return CAN_SEQ_DUPLICATE;
+  }
+
+  bool fresh = isCanPacketFresh(rxNow, tracker.last_rx_ms, timeoutMs);
+  tracker.last_seq = rx_seq;
+  tracker.last_rx_ms = rxNow;
+
+  if (!fresh)
+  {
+    return CAN_SEQ_SYNC;
+  }
+
+  if (delta == 1)
+  {
+    out_delta = 1;
+    return CAN_SEQ_OK;
+  }
+
+  if (delta <= CAN_SEQ_MAX_GAP)
+  {
+    out_delta = delta;
+    out_dropped = (uint32_t)(delta - 1U);
+    return CAN_SEQ_DROPPED;
+  }
+
+  return CAN_SEQ_SYNC;
+}
+
+static void checkFrontMcuReset(unsigned long rxNow, bool is06, CanSeqStatus status, uint8_t rx_seq)
+{
+  if (!isCanActiveState(currentState))
+  {
+    return;
+  }
+
+  if (!front_mcu_established)
+  {
+    if (is06)
+    {
+      if (established_06_frames < 2U)
+      {
+        established_06_frames++;
+      }
+    }
+    else
+    {
+      if (established_02_frames < 10U)
+      {
+        established_02_frames++;
+      }
+    }
+    if (established_02_frames >= 10U && established_06_frames >= 2U)
+    {
+      front_mcu_established = true;
+    }
+    return;
+  }
+
+  if (!((status == CAN_SEQ_SYNC || status == CAN_SEQ_DROPPED) &&
+        (is06 ? (rx_seq <= 2U) : (rx_seq <= 5U))))
+  {
+    return;
+  }
+
+  if (is06)
+  {
+    bool recent = (reset_cand_06_ms != 0) && ((uint32_t)(rxNow - reset_cand_06_ms) <= 500UL);
+    reset_cand_06_sync = recent ? (reset_cand_06_sync || (status == CAN_SEQ_SYNC)) : (status == CAN_SEQ_SYNC);
+    reset_cand_06_ms = rxNow;
+  }
+  else
+  {
+    bool recent = (reset_cand_fast_ms != 0) && ((uint32_t)(rxNow - reset_cand_fast_ms) <= 500UL);
+    reset_cand_fast_sync = recent ? (reset_cand_fast_sync || (status == CAN_SEQ_SYNC)) : (status == CAN_SEQ_SYNC);
+    reset_cand_fast_ms = rxNow;
+  }
+
+  bool fast_recent = (reset_cand_fast_ms != 0) && ((uint32_t)(rxNow - reset_cand_fast_ms) <= 500UL);
+  bool env_recent = (reset_cand_06_ms != 0) && ((uint32_t)(rxNow - reset_cand_06_ms) <= 500UL);
+  if (fast_recent && env_recent && (reset_cand_fast_sync || reset_cand_06_sync))
+  {
+    if (last_front_reset_detect_ms == 0 || (uint32_t)(rxNow - last_front_reset_detect_ms) >= 1000UL)
+    {
+      last_front_reset_detect_ms = rxNow;
+      inj_04_synced = false;
+      portENTER_CRITICAL(&dataMux);
+      front_mcu_reset_count++;
+      last_front_mcu_reset_ms = rxNow;
+      portEXIT_CRITICAL(&dataMux);
+    }
+    reset_cand_fast_ms = 0;
+    reset_cand_fast_sync = false;
+    reset_cand_06_ms = 0;
+    reset_cand_06_sync = false;
+  }
+}
 
 static void clearInjHistory()
 {
@@ -347,6 +489,20 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
 
   if (msg.identifier == 0x02)
   {
+    uint8_t rx_seq = msg.data[7];
+    uint8_t seq_delta = 0;
+    uint32_t seq_dropped = 0;
+    CanSeqStatus seq_status = evaluateCanSeq(seq02, rx_seq, rxNow, FRONT_MCU_CAN_TIMEOUT_MS,
+                                             seq_delta, seq_dropped);
+    if (seq_status == CAN_SEQ_DUPLICATE)
+    {
+      portENTER_CRITICAL(&dataMux);
+      can_rx_duplicate_frames++;
+      portEXIT_CRITICAL(&dataMux);
+      return;
+    }
+    checkFrontMcuReset(rxNow, false, seq_status, rx_seq);
+
     uint16_t rx_rpm = (uint16_t)(msg.data[0] | (msg.data[1] << 8));
     uint16_t rx_spd = (uint16_t)(msg.data[2] | (msg.data[3] << 8));
     uint8_t rx_dfco = msg.data[4] ? 1 : 0;
@@ -394,14 +550,13 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
       }
     }
 
-    // Integrate DFCO and Auto Start-Stop fuel savings at 50 Hz (every 0x02 frame)
+    // Integrate DFCO and Auto Start-Stop fuel savings at 50 Hz (sequence-paced, bridging dropped frames)
     uint32_t dt_02_ms = 0;
-    if (last_02_rx_time != 0 && isCanPacketFresh(rxNow, last_02_rx_time, FRONT_MCU_CAN_TIMEOUT_MS))
+    if (seq_status == CAN_SEQ_OK || seq_status == CAN_SEQ_DROPPED)
     {
-      uint32_t raw_dt = (uint32_t)(rxNow - last_02_rx_time);
-      dt_02_ms = (raw_dt <= 200UL) ? raw_dt : 200UL;
+      uint32_t seq_dt_ms = (uint32_t)seq_delta * CAN_02_INTERVAL_MS;
+      dt_02_ms = (seq_dt_ms <= CAN_02_MAX_INTEGRATION_DT_MS) ? seq_dt_ms : CAN_02_MAX_INTEGRATION_DT_MS;
     }
-    last_02_rx_time = rxNow;
 
     float saved_dfco_us = 0.0f;
     uint32_t saved_auto_stop_ms = 0;
@@ -409,6 +564,9 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
     {
       if (rx_dfco == 1 && rx_rpm > 0)
       {
+        uint32_t dfco_dt_ms = (prevDfcoState == 0 && seq_status == CAN_SEQ_DROPPED)
+                                  ? CAN_02_INTERVAL_MS
+                                  : dt_02_ms;
         float base_pulse_us = latch_active_pulse ? latched_avg_net : last_active_inj_pulse_us;
         float base_map_psi = latch_active_pulse ? latched_avg_map : last_active_dfco_map_psi;
         if (base_pulse_us < 500.0f || base_pulse_us > 10000.0f)
@@ -426,14 +584,21 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
         }
 
         float eff_net_pulse_us = base_pulse_us * map_scale;
+        float avg_rpm = (prevDfcoState == 1 && prev_02_rpm > 0)
+                            ? (0.5f * ((float)prev_02_rpm + (float)rx_rpm))
+                            : (float)rx_rpm;
         // 4-stroke sequential: monitored injector fires once per 2 revolutions (RPM / 120 Hz)
-        saved_dfco_us = ((float)rx_rpm / 120.0f) * eff_net_pulse_us * ((float)dt_02_ms * 0.001f);
+        saved_dfco_us = (avg_rpm / 120.0f) * eff_net_pulse_us * ((float)dfco_dt_ms * 0.001f);
       }
       else if (rx_eco_cut == 1 && currentState == STATE_AUTO_STOP)
       {
-        saved_auto_stop_ms = dt_02_ms;
+        saved_auto_stop_ms = (prev_02_eco_cut == 0 && seq_status == CAN_SEQ_DROPPED)
+                                 ? CAN_02_INTERVAL_MS
+                                 : dt_02_ms;
       }
     }
+    prev_02_rpm = rx_rpm;
+    prev_02_eco_cut = rx_eco_cut;
 
     // Publish all fast engine/motion fields atomically (~0.3 us critical section, zero division/loops)
     portENTER_CRITICAL(&dataMux);
@@ -453,6 +618,7 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
     accumulated_auto_stop_ms += saved_auto_stop_ms;
     dfco_cut_state = rx_dfco;
     injector_state = new_inj_state;
+    can_rx_dropped_frames += seq_dropped;
     lastFastPacketTime = rxNow;
     lastPacketTime = rxNow;
     portEXIT_CRITICAL(&dataMux);
@@ -700,6 +866,25 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
   }
   else if (msg.identifier == 0x05)
   {
+    uint8_t rx_seq = msg.data[7];
+    uint8_t seq_delta = 0;
+    uint32_t seq_dropped = 0;
+    CanSeqStatus seq_status = evaluateCanSeq(seq05, rx_seq, rxNow, FRONT_MCU_CAN_TIMEOUT_MS,
+                                             seq_delta, seq_dropped);
+    if (seq_status == CAN_SEQ_DUPLICATE)
+    {
+      portENTER_CRITICAL(&dataMux);
+      can_rx_duplicate_frames++;
+      portEXIT_CRITICAL(&dataMux);
+      return;
+    }
+    checkFrontMcuReset(rxNow, false, seq_status, rx_seq);
+    if (seq_status == CAN_SEQ_SYNC)
+    {
+      prev_05_map_valid = false;
+      map_rate_psi_per_s = 0.0f;
+    }
+
     uint16_t raw_vac_x100 = (uint16_t)(msg.data[0] | (msg.data[1] << 8));
     uint16_t raw_baro_x100 = (uint16_t)(msg.data[2] | (msg.data[3] << 8));
     bool rx_map_fault = (msg.data[6] != 0);
@@ -715,25 +900,26 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
     if (!rx_map_fault && cur_rpm > 0 && eff_baro >= 8.0f && eff_baro <= 16.5f)
     {
       float cur_map = eff_baro - parsed_vac;
-      if (prev_05_map_time_ms != 0)
+      if (prev_05_map_valid && (seq_status == CAN_SEQ_OK || seq_status == CAN_SEQ_DROPPED))
       {
-        uint32_t dt_ms = (uint32_t)(rxNow - prev_05_map_time_ms);
-        if (dt_ms >= 5UL && dt_ms <= 250UL)
+        uint32_t dt_ms = (uint32_t)seq_delta * CAN_05_INTERVAL_MS;
+        if (dt_ms <= CAN_05_MAX_RATE_DT_MS)
         {
           float inst_rate = (cur_map - prev_05_map_psi) / ((float)dt_ms * 0.001f);
-          map_rate_psi_per_s = 0.35f * inst_rate + 0.65f * map_rate_psi_per_s;
+          float alpha = (seq_delta == 1) ? 0.35f : (1.0f - powf(0.65f, (float)seq_delta));
+          map_rate_psi_per_s = alpha * inst_rate + (1.0f - alpha) * map_rate_psi_per_s;
         }
-        else if (dt_ms > 250UL)
+        else
         {
           map_rate_psi_per_s = 0.0f;
         }
       }
       prev_05_map_psi = cur_map;
-      prev_05_map_time_ms = rxNow;
+      prev_05_map_valid = true;
     }
     else
     {
-      prev_05_map_time_ms = 0;
+      prev_05_map_valid = false;
       prev_05_map_psi = 0.0f;
       map_rate_psi_per_s = 0.0f;
     }
@@ -745,12 +931,27 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
     {
       baro_psi = parsed_baro;
     }
+    can_rx_dropped_frames += seq_dropped;
     lastVacPacketTime = rxNow;
     lastPacketTime = rxNow;
     portEXIT_CRITICAL(&dataMux);
   }
   else if (msg.identifier == 0x06)
   {
+    uint8_t rx_seq = msg.data[7];
+    uint8_t seq_delta = 0;
+    uint32_t seq_dropped = 0;
+    CanSeqStatus seq_status = evaluateCanSeq(seq06, rx_seq, rxNow, FRONT_MCU_TIMEOUT_MS,
+                                             seq_delta, seq_dropped);
+    if (seq_status == CAN_SEQ_DUPLICATE)
+    {
+      portENTER_CRITICAL(&dataMux);
+      can_rx_duplicate_frames++;
+      portEXIT_CRITICAL(&dataMux);
+      return;
+    }
+    checkFrontMcuReset(rxNow, true, seq_status, rx_seq);
+
     uint16_t rx_raw2 = (uint16_t)(msg.data[0] | (msg.data[1] << 8));
     int16_t rx_temp = (int16_t)rawAdcToTempC(rx_raw2);
     uint8_t rx_oil = msg.data[2] ? 1 : 0;
@@ -760,6 +961,7 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
     temp_out = rx_temp;
     oil_level_t = rx_oil;
     ac_switch_state = rx_ac;
+    can_rx_dropped_frames += seq_dropped;
     lastEnvPacketTime = rxNow;
     lastPacketTime = rxNow;
     portEXIT_CRITICAL(&dataMux);
@@ -822,6 +1024,7 @@ static void canRxTask(void *pvParameters)
 
     // Clear Front MCU live telemetry immediately when leaving POS2/driving (Front MCU loses
     // Terminal 15 power in SLEEP/STANDBY/ACC) and zero fast motion/injector states on CAN timeout.
+    bool fastTimedOut = false;
     bool vacTimedOut = false;
     portENTER_CRITICAL(&dataMux);
     bool canActive = isCanActiveState(currentState);
@@ -857,6 +1060,7 @@ static void canRxTask(void *pvParameters)
         live_inj_duty_cycle = 0.0f;
         live_net_pulse_us = 2000.0f;
         live_inj_us_per_psi = cl_inj_us_per_psi;
+        fastTimedOut = true;
       }
       if (!isCanPacketFresh(nowMs, lastInjPacketTime, FRONT_MCU_CAN_TIMEOUT_MS))
       {
@@ -882,18 +1086,38 @@ static void canRxTask(void *pvParameters)
     if (wasCanActive && !canActive)
     {
       // Reset counter sync so the Front MCU's next power-up in POS2 syncs cleanly from frame #1
-      last_02_rx_time = 0;
+      seq02 = {};
+      seq05 = {};
+      seq06 = {};
+      prev_02_rpm = 0;
+      prev_02_eco_cut = 0;
+      established_02_frames = 0;
+      established_06_frames = 0;
+      front_mcu_established = false;
+      reset_cand_fast_ms = 0;
+      reset_cand_fast_sync = false;
+      reset_cand_06_ms = 0;
+      reset_cand_06_sync = false;
       inj_04_synced = false;
       prev_05_map_psi = 0.0f;
-      prev_05_map_time_ms = 0;
+      prev_05_map_valid = false;
       map_rate_psi_per_s = 0.0f;
       cl_session_learn_samples = 0;
       clearInjHistory();
     }
-    else if (vacTimedOut)
+    else
     {
-      prev_05_map_time_ms = 0;
-      map_rate_psi_per_s = 0.0f;
+      if (fastTimedOut)
+      {
+        prev_02_rpm = 0;
+        prev_02_eco_cut = 0;
+      }
+      if (vacTimedOut)
+      {
+        prev_05_map_valid = false;
+        prev_05_map_psi = 0.0f;
+        map_rate_psi_per_s = 0.0f;
+      }
     }
     wasCanActive = canActive;
 
