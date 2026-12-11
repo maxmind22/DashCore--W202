@@ -32,7 +32,9 @@ enum MenuMode : uint8_t
   MENU_LIST,
   MENU_CONFIRM,
   MENU_DIAGNOSTICS,
-  MENU_PAIRING
+  MENU_PAIRING,
+  MENU_START_DIAG,
+  MENU_CHARGE_DIAG
 };
 
 enum MenuItemId : uint8_t
@@ -45,6 +47,8 @@ enum MenuItemId : uint8_t
   MENU_ITEM_SLEEP_6H,
   MENU_ITEM_PAIR_PHONE,
   MENU_ITEM_DIAGNOSTICS,
+  MENU_ITEM_START_DIAG,
+  MENU_ITEM_CHARGE_DIAG,
   MENU_ITEM_COUNT
 };
 
@@ -64,6 +68,8 @@ static constexpr MenuItemDef kMenuItems[MENU_ITEM_COUNT] = {
     {MENU_ITEM_SLEEP_6H, "SLEEP 6 HRS", false},
     {MENU_ITEM_PAIR_PHONE, "PAIR PHONE", false},
     {MENU_ITEM_DIAGNOSTICS, "DIAGNOSTICS", true},
+    {MENU_ITEM_START_DIAG, "START DIAG", true},
+    {MENU_ITEM_CHARGE_DIAG, "CHARGE DIAG", true},
 };
 
 static bool isMenuItemAllowed(uint8_t idx)
@@ -88,6 +94,7 @@ static char confirmMsg[32] = "";
 static int8_t lastCountdownSec = -1;
 static int16_t lastBarFillW = -1;
 static uint8_t lastPairStatusDrawn = 255;
+static unsigned long chargeDiagNoBrakeUntilMs = 0;
 
 void loadSettingsFromNVS()
 {
@@ -124,6 +131,22 @@ void saveSettingsToNVS()
 bool isMenuActive()
 {
   return menuMode != MENU_CLOSED;
+}
+
+bool isStartDiagActive()
+{
+  return menuMode == MENU_START_DIAG;
+}
+
+bool isChargeDiagActive()
+{
+  return menuMode == MENU_CHARGE_DIAG;
+}
+
+void notifyChargeDiagNoBrake(unsigned long now)
+{
+  chargeDiagNoBrakeUntilMs = now + 2500UL;
+  lastDiagDrawMs = 0;
 }
 
 bool consumeMenuJustClosed()
@@ -200,7 +223,7 @@ void onMenuShortPress(unsigned long now)
     lastBarFillW = -1;
     playMenuTone(1, 30, 0, now);
   }
-  else if (menuMode == MENU_DIAGNOSTICS || menuMode == MENU_CONFIRM || menuMode == MENU_PAIRING)
+  else if (menuMode == MENU_DIAGNOSTICS || menuMode == MENU_CONFIRM || menuMode == MENU_PAIRING || menuMode == MENU_START_DIAG || menuMode == MENU_CHARGE_DIAG)
   {
     playMenuTone(1, 50, 0, now);
     closeMenu(now);
@@ -224,6 +247,12 @@ static const char *getStateTag()
     return "ACC";
   case STATE_IGNITION:
     return "IGN";
+  case STATE_CRANKING:
+    return "CRANK";
+  case STATE_RUNNING:
+    return "RUN";
+  case STATE_AUTO_STOP:
+    return "AUTO";
   default:
     return "STBY";
   }
@@ -234,32 +263,34 @@ static void getItemValueStr(MenuItemId id, char *out, size_t outSize, uint8_t &o
   switch (id)
   {
   case MENU_ITEM_EXIT:
-    snprintf(out, outSize, "[ESC]");
+    snprintf(out, outSize, "ESC");
     outColor = COLOR_CYAN;
     break;
   case MENU_ITEM_AUTO_LOCK:
-    snprintf(out, outSize, setting_auto_lock ? "[ON ]" : "[OFF]");
+    snprintf(out, outSize, setting_auto_lock ? "ON " : "OFF");
     outColor = setting_auto_lock ? COLOR_GREEN : COLOR_GRAY;
     break;
   case MENU_ITEM_RESET_TRIP:
-    snprintf(out, outSize, "[RUN]");
+    snprintf(out, outSize, "RUN");
     outColor = COLOR_CYAN;
     break;
   case MENU_ITEM_VALET_MODE:
-    snprintf(out, outSize, setting_valet_mode ? "[ON ]" : "[OFF]");
+    snprintf(out, outSize, setting_valet_mode ? "ON " : "OFF");
     outColor = setting_valet_mode ? COLOR_GREEN : COLOR_GRAY;
     break;
   case MENU_ITEM_AUTO_STOP:
-    snprintf(out, outSize, setting_auto_stop ? "[ON ]" : "[OFF]");
+    snprintf(out, outSize, setting_auto_stop ? "ON " : "OFF");
     outColor = setting_auto_stop ? COLOR_GREEN : COLOR_GRAY;
     break;
   case MENU_ITEM_SLEEP_6H:
-    snprintf(out, outSize, extendedSleepActive ? "[ON ]" : "[OFF]");
+    snprintf(out, outSize, extendedSleepActive ? "ON " : "OFF");
     outColor = extendedSleepActive ? COLOR_GREEN : COLOR_GRAY;
     break;
   case MENU_ITEM_PAIR_PHONE:
   case MENU_ITEM_DIAGNOSTICS:
-    snprintf(out, outSize, "[ > ]");
+  case MENU_ITEM_START_DIAG:
+  case MENU_ITEM_CHARGE_DIAG:
+    snprintf(out, outSize, " > ");
     outColor = COLOR_CYAN;
     break;
   default:
@@ -353,6 +384,26 @@ static void activateSelectedItem(unsigned long now)
   case MENU_ITEM_DIAGNOSTICS:
     playMenuTone(1, 60, 0, now);
     menuMode = MENU_DIAGNOSTICS;
+    subScreenStartMs = now;
+    lastDiagDrawMs = 0;
+    needsFullRedraw = true;
+    lastCountdownSec = -1;
+    break;
+
+  case MENU_ITEM_START_DIAG:
+    resetStartDiagSession();
+    playMenuTone(1, 60, 0, now);
+    menuMode = MENU_START_DIAG;
+    subScreenStartMs = now;
+    lastDiagDrawMs = 0;
+    needsFullRedraw = true;
+    lastCountdownSec = -1;
+    break;
+
+  case MENU_ITEM_CHARGE_DIAG:
+    playMenuTone(1, 60, 0, now);
+    chargeDiagNoBrakeUntilMs = 0;
+    menuMode = MENU_CHARGE_DIAG;
     subScreenStartMs = now;
     lastDiagDrawMs = 0;
     needsFullRedraw = true;
@@ -455,7 +506,7 @@ static void renderMenuList(unsigned long now)
       uint8_t valColor = COLOR_WHITE;
       if (!allowed)
       {
-        snprintf(valStr, sizeof(valStr), "[LCK]");
+        snprintf(valStr, sizeof(valStr), "LCK");
         valColor = COLOR_GRAY;
       }
       else
@@ -937,16 +988,994 @@ static void renderPairingScreen(unsigned long now)
   drawProgressBar(elapsed, MENU_PAIR_TIMEOUT_MS, COLOR_CYAN, false);
 }
 
+static const char *startDiagGateStr(int8_t gate)
+{
+  if (gate == 1)
+    return "OK";
+  if (gate == 0)
+    return "NO";
+  return "--";
+}
+
+static void drawStartDiagTextLine(int16_t y, const char *text, uint8_t color)
+{
+  tv.fillRect(14, y, 228, 8, COLOR_BLACK);
+  tv.setCursor(14, y);
+  tv.setTextColor(color, COLOR_BLACK);
+  tv.print(text);
+}
+
+static void getStartDiagExplanation(const StartDiagState &sd,
+                                    char *banner, size_t bannerSz,
+                                    char *reason1, size_t r1Sz,
+                                    char *reason2, size_t r2Sz,
+                                    uint8_t &bannerBg, uint8_t &bannerFg)
+{
+  bannerBg = COLOR_RED;
+  bannerFg = COLOR_WHITE;
+
+  switch (sd.stage)
+  {
+  case START_DIAG_IDLE:
+    bannerBg = COLOR_BLACK;
+    bannerFg = COLOR_CYAN;
+    snprintf(banner, bannerSz, "READY - PRESS BRAKE & START");
+    snprintf(reason1, r1Sz, "HOLD BRAKE & TAP START BUTTON");
+    snprintf(reason2, r2Sz, "DIAG REPORTS WHY START FAILED");
+    return;
+
+  case START_DIAG_BRAKE_CHECK:
+    bannerBg = COLOR_YELLOW;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bannerSz, "CHECKING BRAKE (100ms)...");
+    snprintf(reason1, r1Sz, "IGN ENERGIZED TO READ PIN36");
+    snprintf(reason2, r2Sz, "HOLD BRAKE PEDAL STEADY");
+    return;
+
+  case START_DIAG_PRIMING:
+    bannerBg = COLOR_YELLOW;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bannerSz, "PRIMING ECU / FUEL...");
+    snprintf(reason1, r1Sz, "BRAKE & KEY OK - WAITING PRIME");
+    snprintf(reason2, r2Sz, "STARTER ENGAGES NEXT");
+    return;
+
+  case START_DIAG_WAIT_SPINDOWN:
+    bannerBg = COLOR_YELLOW;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bannerSz, "HOLD: RPM > 50 (SPINNING)");
+    snprintf(reason1, r1Sz, "CAN RPM:%u (>%u), STARTER OFF",
+             (unsigned)sd.finalRpm, (unsigned)ENGINE_SPINDOWN_RPM_THRESHOLD);
+    snprintf(reason2, r2Sz, "WAITING ENGINE TO STOP");
+    return;
+
+  case START_DIAG_CRANKING:
+    bannerBg = COLOR_YELLOW;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bannerSz, "CRANKING (STARTER ON)...");
+    snprintf(reason1, r1Sz, "MONITORING Ipk, Vmin & CAN RPM");
+    snprintf(reason2, r2Sz, "AUTO CUTOFF AT 5.0s IF NO START");
+    return;
+
+  case START_DIAG_WAIT_RESULT:
+    bannerBg = COLOR_YELLOW;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bannerSz, "ANALYZING CRANK DATA...");
+    snprintf(reason1, r1Sz, "READING STARTER ADC WAVEFORM");
+    snprintf(reason2, r2Sz, "PLEASE WAIT...");
+    return;
+
+  case START_DIAG_DONE:
+  default:
+    break;
+  }
+
+  switch (sd.outcome)
+  {
+  case START_DIAG_NO_BRAKE:
+    snprintf(banner, bannerSz, "NO BRAKE SIGNAL");
+    snprintf(reason1, r1Sz, "PIN36 HIGH AFTER 100ms IGN");
+    snprintf(reason2, r2Sz, "PRESS PEDAL OR CHK BRAKE SW");
+    break;
+
+  case START_DIAG_NO_KEY:
+    snprintf(banner, bannerSz, "NO KEY / NOT AUTHORIZED");
+    snprintf(reason1, r1Sz, "BLE PHONE KEY NOT DETECTED");
+    snprintf(reason2, r2Sz, "BRING PHONE NEAR OR PAIR/BYPASS");
+    break;
+
+  case START_DIAG_ALREADY_RUNNING:
+    bannerBg = COLOR_GREEN;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bannerSz, "ENGINE ALREADY RUNNING");
+    snprintf(reason1, r1Sz, "CAN RPM:%u (>=%u)",
+             (unsigned)sd.finalRpm, (unsigned)ENGINE_STARTED_RPM);
+    snprintf(reason2, r2Sz, "STARTER BLOCKED FOR SAFETY");
+    break;
+
+  case START_DIAG_AUTH_LOST:
+    snprintf(banner, bannerSz, "KEY AUTH LOST MID-CRANK");
+    snprintf(reason1, r1Sz, "PHONE/BYPASS DROPPED DURING TRY");
+    snprintf(reason2, r2Sz, "KEEP PHONE IN RANGE & RETRY");
+    break;
+
+  case START_DIAG_SPINDOWN_BLOCKED:
+    snprintf(banner, bannerSz, "RPM > 50 BLOCKED START");
+    snprintf(reason1, r1Sz, "CAN RPM:%u HELD STARTER OFF", (unsigned)sd.finalRpm);
+    snprintf(reason2, r2Sz, "CHK CKP NOISE OR WAIT STOP");
+    break;
+
+  case START_DIAG_NO_CRANK:
+    snprintf(banner, bannerSz, "START SENT - NO CRANK");
+    snprintf(reason1, r1Sz, "ST RLY ON, Ipk:%3.0fA (<40A)",
+             sd.starterRes.peak_starter_a);
+    snprintf(reason2, r2Sz, "CHK RELAY/FUSE/SOLENOID/P-N");
+    break;
+
+  case START_DIAG_BATT_COLLAPSE:
+    snprintf(banner, bannerSz, "BATTERY COLLAPSED");
+    snprintf(reason1, r1Sz, "Vmin:%4.1fV (<8.5V), Ipk:%3.0fA",
+             sd.starterRes.min_crank_v, sd.starterRes.peak_starter_a);
+    snprintf(reason2, r2Sz, "CHARGE/TEST BATT & TERMINALS");
+    break;
+
+  case START_DIAG_STARTER_SLIP:
+    snprintf(banner, bannerSz, "STARTER SLIP (NO ENGAGE)");
+    snprintf(reason1, r1Sz, "Ipk:%3.0fA Ist:%3.0fA RPM:%u",
+             sd.starterRes.peak_starter_a, sd.starterRes.steady_i_a,
+             (unsigned)sd.maxRpmSeen);
+    snprintf(reason2, r2Sz, "BENDIX/SOLENOID NOT ENGAGING");
+    break;
+
+  case START_DIAG_WEAK_BATTERY:
+    snprintf(banner, bannerSz, "WEAK BATTERY (LOW V)");
+    snprintf(reason1, r1Sz, "Vmin:%4.1fV (<9.0V) TIMED OUT",
+             sd.starterRes.min_crank_v);
+    snprintf(reason2, r2Sz, "CHARGE BATTERY / CHK CABLES");
+    break;
+
+  case START_DIAG_CRANK_NO_RPM:
+    snprintf(banner, bannerSz, "CRANKED - NO RPM SIGNAL");
+    snprintf(reason1, r1Sz, "Ipk:%3.0fA BUT CAN RPM = 0",
+             sd.starterRes.peak_starter_a);
+    snprintf(reason2, r2Sz, "CHK CRANK SENSOR (CKP) / ECU");
+    break;
+
+  case START_DIAG_CRANK_NO_FIRE:
+    snprintf(banner, bannerSz, "CRANKED - NO FIRE");
+    snprintf(reason1, r1Sz, "MAX %uRPM, DID NOT CATCH",
+             (unsigned)sd.maxRpmSeen);
+    snprintf(reason2, r2Sz, "CHK FUEL PUMP / SPARK / ECU");
+    break;
+
+  case START_DIAG_CRANK_STALLED:
+    snprintf(banner, bannerSz, "CRANKED - STALLED");
+    snprintf(reason1, r1Sz, "HIT %uRPM THEN DROPPED OUT",
+             (unsigned)sd.maxRpmSeen);
+    snprintf(reason2, r2Sz, "CHK FUEL PRESSURE / IDLE / MAF");
+    break;
+
+  case START_DIAG_TIMEOUT_ADC_ERR:
+    snprintf(banner, bannerSz, "CRANK TIMED OUT (ADC ERR)");
+    snprintf(reason1, r1Sz, "5.0s TIMEOUT, ADC DATA INVALID");
+    snprintf(reason2, r2Sz, "CHK ADS1115 & STARTER/FUEL");
+    break;
+
+  case START_DIAG_BLIND_NO_CRANK:
+    snprintf(banner, bannerSz, "BLIND CRANK - NO CURRENT");
+    snprintf(reason1, r1Sz, "CAN OFF, ST ON, Ipk:%3.0fA (<40A)",
+             sd.starterRes.peak_starter_a);
+    snprintf(reason2, r2Sz, "CHK CAN BUS & RELAY/SOLENOID");
+    break;
+
+  case START_DIAG_BLIND_CRANK_OK:
+    bannerBg = COLOR_YELLOW;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bannerSz, "ENGINE STARTED (CAN OFF)");
+    snprintf(reason1, r1Sz, "BLIND 1.2s CRANK Ipk:%3.0fA",
+             sd.starterRes.peak_starter_a);
+    snprintf(reason2, r2Sz, "CRANKED OK - CHECK FRONT MCU");
+    break;
+
+  case START_DIAG_STARTED:
+    bannerBg = COLOR_GREEN;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bannerSz, "ENGINE STARTED!");
+    snprintf(reason1, r1Sz, "REACHED %uRPM IN %ums",
+             (unsigned)sd.finalRpm, (unsigned)sd.crankDurMs);
+    snprintf(reason2, r2Sz, "ALL START GATES PASSED");
+    break;
+
+  default:
+    bannerBg = COLOR_BLACK;
+    bannerFg = COLOR_CYAN;
+    snprintf(banner, bannerSz, "READY - PRESS BRAKE & START");
+    snprintf(reason1, r1Sz, "HOLD BRAKE & TAP START BUTTON");
+    snprintf(reason2, r2Sz, "DIAG REPORTS WHY START FAILED");
+    break;
+  }
+}
+
+static void renderStartDiagScreen(unsigned long now)
+{
+  static uint16_t lastAttemptSeen = 0;
+  static uint8_t lastStageDrawn = 255;
+  static uint8_t lastOutcomeDrawn = 255;
+  static uint8_t lastStateDrawn = 255;
+  static unsigned long successStartMs = 0;
+
+  const StartDiagState &sd = getStartDiagState();
+
+  if (needsFullRedraw)
+  {
+    tv.fillScreen(COLOR_BLACK);
+    tv.setFont();
+    tv.setTextSize(1);
+
+    tv.setCursor(14, 18);
+    tv.setTextColor(COLOR_CYAN);
+    tv.print("PUSH START DIAG");
+
+    tv.drawFastHLine(14, 31, 228, COLOR_GRAY);
+    tv.drawFastHLine(14, 73, 228, COLOR_GRAY);
+    tv.drawFastHLine(14, 174, 228, COLOR_GRAY);
+
+    needsFullRedraw = false;
+    lastDiagDrawMs = 0;
+    lastCountdownSec = -1;
+    lastAttemptSeen = sd.attemptCount;
+    lastStageDrawn = 255;
+    lastOutcomeDrawn = 255;
+    lastStateDrawn = 255;
+    successStartMs = 0;
+  }
+
+  bool attemptBusy = (sd.stage != START_DIAG_IDLE && sd.stage != START_DIAG_DONE);
+  if (attemptBusy || sd.attemptCount != lastAttemptSeen)
+  {
+    subScreenStartMs = now;
+    lastAttemptSeen = sd.attemptCount;
+  }
+
+  bool isSuccessDone = (currentState == STATE_RUNNING &&
+                        sd.stage == START_DIAG_DONE &&
+                        (sd.outcome == START_DIAG_STARTED ||
+                         sd.outcome == START_DIAG_ALREADY_RUNNING ||
+                         sd.outcome == START_DIAG_BLIND_CRANK_OK));
+
+  unsigned long elapsed = 0;
+  unsigned long activeTimeout = MENU_START_DIAG_TIMEOUT_MS;
+  if (isSuccessDone)
+  {
+    if (successStartMs == 0)
+    {
+      successStartMs = now;
+    }
+    elapsed = now - successStartMs;
+    activeTimeout = MENU_START_DIAG_SUCCESS_HOLD_MS;
+    if (elapsed >= MENU_START_DIAG_SUCCESS_HOLD_MS)
+    {
+      closeMenu(now);
+      return;
+    }
+  }
+  else
+  {
+    successStartMs = 0;
+    elapsed = now - subScreenStartMs;
+    if (elapsed >= MENU_START_DIAG_TIMEOUT_MS)
+    {
+      closeMenu(now);
+      return;
+    }
+  }
+
+  bool stateChanged = ((uint8_t)sd.stage != lastStageDrawn) ||
+                      ((uint8_t)sd.outcome != lastOutcomeDrawn) ||
+                      ((uint8_t)currentState != lastStateDrawn);
+
+  if (lastDiagDrawMs == 0 || stateChanged || (now - lastDiagDrawMs >= 200UL))
+  {
+    lastDiagDrawMs = now;
+    lastStageDrawn = (uint8_t)sd.stage;
+    lastOutcomeDrawn = (uint8_t)sd.outcome;
+    lastStateDrawn = (uint8_t)currentState;
+
+    // Header state tag
+    const char *stTag = getStateTag();
+    tv.fillRect(190, 16, 52, 12, COLOR_BLACK);
+    int16_t rx = 240 - (int16_t)(strlen(stTag) * 6);
+    tv.setCursor(rx, 18);
+    tv.setTextColor((currentState == STATE_CRANKING) ? COLOR_YELLOW
+                    : ((currentState == STATE_RUNNING) ? COLOR_GREEN : COLOR_CYAN),
+                    COLOR_BLACK);
+    tv.print(stTag);
+
+    portENTER_CRITICAL(&dataMux);
+    float vFilt = voltage_filtered;
+    float iFilt = current_A_filtered;
+    uint16_t rpmSnap = rpm;
+    unsigned long lastFastSnap = lastFastPacketTime;
+    portEXIT_CRITICAL(&dataMux);
+
+    bool btnHeldNow = (digitalRead(PIN_BTN_START) == LOW);
+    bool brakePinLow = (digitalRead(PIN_INPUT_BRAKE) == LOW);
+    bool accOn = false;
+    bool ignOn = false;
+    bool startOn = false;
+    getRelayCommandStates(accOn, ignOn, startOn);
+
+    bool canActive = isCanActiveState(currentState);
+    bool canFresh = canActive && isCanPacketFresh(now, lastFastSnap, FRONT_MCU_CAN_TIMEOUT_MS);
+
+    // Row 1 (y = 37): Button & Brake live inputs
+    tv.fillRect(14, 37, 228, 8, COLOR_BLACK);
+    tv.setCursor(14, 37);
+    tv.setTextColor(btnHeldNow ? COLOR_CYAN : COLOR_WHITE, COLOR_BLACK);
+    tv.print(btnHeldNow ? "BTN:HELD" : "BTN:IDLE");
+
+    tv.setCursor(124, 37);
+    if (!ignOn)
+    {
+      tv.setTextColor(COLOR_GRAY, COLOR_BLACK);
+      tv.print("BRK:IGN OFF");
+    }
+    else if (brakePinLow)
+    {
+      tv.setTextColor(COLOR_GREEN, COLOR_BLACK);
+      tv.print("BRK:PRESSED");
+    }
+    else
+    {
+      tv.setTextColor(COLOR_YELLOW, COLOR_BLACK);
+      tv.print("BRK:OFF");
+    }
+
+    // Row 2 (y = 49): Auth Key & CAN live status
+    tv.fillRect(14, 49, 228, 8, COLOR_BLACK);
+    tv.setCursor(14, 49);
+    if (setting_valet_mode)
+    {
+      tv.setTextColor(COLOR_YELLOW, COLOR_BLACK);
+      tv.print("KEY:VALET");
+    }
+    else if (phoneAuthBypassed)
+    {
+      tv.setTextColor(COLOR_YELLOW, COLOR_BLACK);
+      tv.print("KEY:BYPASS");
+    }
+    else if (phoneAuthorized)
+    {
+      tv.setTextColor(COLOR_GREEN, COLOR_BLACK);
+      tv.print("KEY:PHONE OK");
+    }
+    else
+    {
+      tv.setTextColor(COLOR_RED, COLOR_BLACK);
+      tv.print("KEY:NONE");
+    }
+
+    char canBuf[20];
+    tv.setCursor(124, 49);
+    if (!canActive)
+    {
+      tv.setTextColor(COLOR_GRAY, COLOR_BLACK);
+      tv.print("CAN:IGN OFF");
+    }
+    else if (canFresh)
+    {
+      snprintf(canBuf, sizeof(canBuf), "CAN:%uRPM", (unsigned)rpmSnap);
+      tv.setTextColor(COLOR_GREEN, COLOR_BLACK);
+      tv.print(canBuf);
+    }
+    else
+    {
+      tv.setTextColor(COLOR_RED, COLOR_BLACK);
+      tv.print("CAN:TIMEOUT");
+    }
+
+    // Row 3 (y = 61): Battery & Relay states
+    char batBuf[40];
+    snprintf(batBuf, sizeof(batBuf), "BAT:%4.1fV %+4.0fA  RLY:A%u I%u S%u",
+             vFilt, iFilt, accOn ? 1U : 0U, ignOn ? 1U : 0U, startOn ? 1U : 0U);
+    drawStartDiagTextLine(61, batBuf, startOn ? COLOR_YELLOW : COLOR_WHITE);
+
+    // Diagnosis banner + reasons
+    char banner[40];
+    char reason1[40];
+    char reason2[40];
+    uint8_t bannerBg = COLOR_BLACK;
+    uint8_t bannerFg = COLOR_CYAN;
+    getStartDiagExplanation(sd, banner, sizeof(banner),
+                            reason1, sizeof(reason1),
+                            reason2, sizeof(reason2),
+                            bannerBg, bannerFg);
+
+    tv.fillRect(14, 79, 228, 15, bannerBg);
+    tv.setCursor(18, 83);
+    tv.setTextColor(bannerFg, bannerBg);
+    tv.print(banner);
+
+    uint8_t r1Color = (sd.stage == START_DIAG_IDLE) ? COLOR_WHITE
+                      : (attemptBusy ? COLOR_YELLOW
+                         : (bannerBg == COLOR_GREEN ? COLOR_GREEN : COLOR_WHITE));
+    drawStartDiagTextLine(100, reason1, r1Color);
+    drawStartDiagTextLine(113, reason2, COLOR_GRAY);
+
+    // Electrical / Crank metrics
+    char m1[40];
+    char m2[40];
+    if (sd.starterSent && sd.hasStarterRes && !sd.starterRes.sensor_err)
+    {
+      snprintf(m1, sizeof(m1), "Ipk:%3.0fA Vmin:%4.1fV Lat:%3ums",
+               sd.starterRes.peak_starter_a,
+               sd.starterRes.min_crank_v,
+               (unsigned)sd.starterRes.engage_latency_ms);
+      snprintf(m2, sizeof(m2), "Dur:%4ums MaxRPM:%4u CAN:%s",
+               (unsigned)sd.crankDurMs,
+               (unsigned)sd.maxRpmSeen,
+               sd.canFreshDuringCrank ? "OK" : "OFF");
+    }
+    else if (sd.starterSent)
+    {
+      snprintf(m1, sizeof(m1), "Ipk:---  Vmin:---   ADC:%s",
+               (sd.hasStarterRes && sd.starterRes.sensor_err) ? "ERR" : "WAIT");
+      snprintf(m2, sizeof(m2), "Dur:%4ums MaxRPM:%4u CAN:%s",
+               (unsigned)sd.crankDurMs,
+               (unsigned)sd.maxRpmSeen,
+               sd.canFreshDuringCrank ? "OK" : "OFF");
+    }
+    else if (sd.attemptCount > 0)
+    {
+      snprintf(m1, sizeof(m1), "ATTEMPT #%u  STARTER: NOT SENT",
+               (unsigned)sd.attemptCount);
+      snprintf(m2, sizeof(m2), "BLOCKED BEFORE SOLENOID STAGE");
+    }
+    else
+    {
+      snprintf(m1, sizeof(m1), "ATTEMPTS: 0  NO CRANK DATA YET");
+      m2[0] = '\0';
+    }
+    drawStartDiagTextLine(130, m1, COLOR_CYAN);
+    drawStartDiagTextLine(143, m2, COLOR_WHITE);
+
+    // Gate trace line
+    const char *crkStr = !sd.starterSent ? "--"
+                         : ((sd.hasStarterRes && !sd.starterRes.sensor_err)
+                                ? (sd.starterRes.engaged ? "OK" : "NO")
+                                : "??");
+    char gateLine[40];
+    snprintf(gateLine, sizeof(gateLine), "BRK:%s KEY:%s PRM:%s ST:%s CRK:%s",
+             startDiagGateStr(sd.gateBrake),
+             startDiagGateStr(sd.gateKey),
+             startDiagGateStr(sd.gatePrime),
+             sd.starterSent ? "ON" : "--",
+             crkStr);
+    drawStartDiagTextLine(156, gateLine, COLOR_GRAY);
+
+    // Footer instruction
+    tv.fillRect(14, 182, 200, 12, COLOR_BLACK);
+    tv.setCursor(14, 184);
+    if (attemptBusy)
+    {
+      tv.setTextColor(COLOR_YELLOW, COLOR_BLACK);
+      tv.print("CRANKING / TESTING...");
+    }
+    else if (isSuccessDone)
+    {
+      tv.setTextColor(COLOR_GREEN, COLOR_BLACK);
+      tv.print("TAP/HOLD: EXIT NOW");
+    }
+    else
+    {
+      tv.setTextColor(COLOR_GRAY, COLOR_BLACK);
+      tv.print("TAP:START  HOLD:EXIT");
+    }
+  }
+
+  unsigned long remainingMs = (elapsed < activeTimeout) ? (activeTimeout - elapsed) : 0;
+  int8_t remSec = (int8_t)((remainingMs + 999UL) / 1000UL);
+  if (remSec < 1)
+    remSec = 1;
+  if (remSec != lastCountdownSec)
+  {
+    lastCountdownSec = remSec;
+    char cdBuf[10];
+    snprintf(cdBuf, sizeof(cdBuf), "%2ds", (int)remSec);
+    tv.fillRect(216, 184, 28, 8, COLOR_BLACK);
+    tv.setCursor(218, 184);
+    tv.setTextColor(isSuccessDone ? COLOR_GREEN : COLOR_CYAN, COLOR_BLACK);
+    tv.print(cdBuf);
+  }
+}
+
+static const char *adcErrShortStr(uint8_t code)
+{
+  switch (code)
+  {
+  case ADC_ERR_I2C_WR:  return "WR";
+  case ADC_ERR_TIMEOUT: return "TO";
+  case ADC_ERR_CFG_MUX: return "MX";
+  case ADC_ERR_I2C_RD:  return "RD";
+  case ADC_ERR_NONPOS:  return "0V";
+  default:              return "OK";
+  }
+}
+
+static const char *chargeRegModeShortStr(uint8_t mode)
+{
+  switch (mode)
+  {
+  case CHG_MODE_OFF_ENG_STOP: return "ENG OFF";
+  case CHG_MODE_SOFT_DELAY:   return "2S SOFT DELAY";
+  case CHG_MODE_TRIP_RELAY:   return "RELAY TRIPPED";
+  case CHG_MODE_SENSOR_ERR:   return "ADC/I2C ERR";
+  case CHG_MODE_OV_CUT:       return "OV FIELD CUT";
+  case CHG_MODE_ACCEL_CUT:    return "ACCEL CUTOFF";
+  case CHG_MODE_AC_ZERO_CHG:  return "AC 0A LOAD CAP";
+  case CHG_MODE_OV_GUARD:     return "OV GUARD TRIM";
+  case CHG_MODE_DFCO_REGEN:   return "DFCO REGEN";
+  case CHG_MODE_REGULATING:   return "REGULATING";
+  default:                    return "UNKNOWN";
+  }
+}
+
+static void fillChargeFaultDetails(uint8_t cause, bool isActive,
+                                   float v, float c, uint16_t pwm,
+                                   uint8_t vErr, uint8_t cErr, uint8_t fails,
+                                   uint16_t i2cRec, uint16_t rpmVal,
+                                   char *banner, size_t bSz,
+                                   char *reason1, size_t r1Sz,
+                                   char *reason2, size_t r2Sz,
+                                   uint8_t &bannerBg, uint8_t &bannerFg)
+{
+  bannerBg = isActive ? COLOR_RED : COLOR_YELLOW;
+  bannerFg = isActive ? COLOR_WHITE : COLOR_BLACK;
+
+  switch (cause)
+  {
+  case CHARGE_DIAG_TRIP_OV:
+    snprintf(banner, bSz, isActive ? "TRIP: OVERVOLTAGE (>=14.2V)" : "LAST: OVERVOLT TRIP");
+    if (isActive)
+      snprintf(reason1, r1Sz, "V:%4.1fV I:%+4.0fA PWM:%u RLY OPEN", v, c, (unsigned)pwm);
+    else
+      snprintf(reason1, r1Sz, "CAPTURED %4.1fV %+4.0fA P%u @%u", v, c, (unsigned)pwm, (unsigned)rpmVal);
+    snprintf(reason2, r2Sz, "CHK FIELD MOSFET / SENSE WIRE");
+    break;
+
+  case CHARGE_DIAG_TRIP_OC:
+    snprintf(banner, bSz, isActive ? "TRIP: OVERCURRENT (>40A)" : "LAST: OVERCURRENT TRIP");
+    if (isActive)
+      snprintf(reason1, r1Sz, "I:%+4.0fA V:%4.1fV PWM:%u RLY OPEN", c, v, (unsigned)pwm);
+    else
+      snprintf(reason1, r1Sz, "CAPTURED %4.1fV %+4.0fA P%u @%u", v, c, (unsigned)pwm, (unsigned)rpmVal);
+    snprintf(reason2, r2Sz, "CHK BATT/ALT LOAD OR SHUNT CAL");
+    break;
+
+  case CHARGE_DIAG_TRIP_OVOC:
+    snprintf(banner, bSz, isActive ? "TRIP: OVERVOLT + OVERCURR" : "LAST: OV + OC TRIP");
+    if (isActive)
+      snprintf(reason1, r1Sz, "V:%4.1fV I:%+4.0fA RLY OPEN", v, c);
+    else
+      snprintf(reason1, r1Sz, "CAPTURED %4.1fV %+4.0fA P%u @%u", v, c, (unsigned)pwm, (unsigned)rpmVal);
+    snprintf(reason2, r2Sz, "CHK FIELD SHORT & HEAVY LOAD");
+    break;
+
+  case CHARGE_DIAG_TRIP_ADC:
+    snprintf(banner, bSz, isActive ? "TRIP: ADC / I2C FAULT" : "LAST: ADC / I2C TRIP");
+    if (isActive)
+      snprintf(reason1, r1Sz, "V:%s I:%s FAIL:%u I2C:%u",
+               adcErrShortStr(vErr), adcErrShortStr(cErr),
+               (unsigned)fails, (unsigned)i2cRec);
+    else
+      snprintf(reason1, r1Sz, "V:%s I:%s FAIL:%u @%uRPM",
+               adcErrShortStr(vErr), adcErrShortStr(cErr),
+               (unsigned)fails, (unsigned)rpmVal);
+    snprintf(reason2, r2Sz, "CHK ADS1115 SDA/SCL & 3V3 RAIL");
+    break;
+
+  case CHARGE_DIAG_SUST_OV:
+    snprintf(banner, bSz, isActive ? "SUSTAINED OVERVOLT (>=14.0V)" : "LAST: SUSTAINED OVERVOLT");
+    if (isActive)
+      snprintf(reason1, r1Sz, "V:%4.1fV >= 14.0V FOR >2.0s", v);
+    else
+      snprintf(reason1, r1Sz, "CAPTURED %4.1fV %+4.0fA P%u @%u", v, c, (unsigned)pwm, (unsigned)rpmVal);
+    snprintf(reason2, r2Sz, "CHK FIELD MOSFET / EXCITATION");
+    break;
+
+  case CHARGE_DIAG_UNRESP:
+    snprintf(banner, bSz, isActive ? "NO ALT OUTPUT (FIELD SAT)" : "LAST: NO ALT OUTPUT");
+    if (isActive)
+      snprintf(reason1, r1Sz, "PWM:%u RPM:%u V:%4.1fV I:%+3.0fA",
+               (unsigned)pwm, (unsigned)rpmVal, v, c);
+    else
+      snprintf(reason1, r1Sz, "CAPTURED %4.1fV %+4.0fA P%u @%u", v, c, (unsigned)pwm, (unsigned)rpmVal);
+    snprintf(reason2, r2Sz, "CHK BELT / BRUSHES / FIELD / D+");
+    break;
+
+  case CHARGE_DIAG_BATT_LOW:
+  default:
+    snprintf(banner, bSz, isActive ? "BATTERY LOW (<12.2V RUNNING)" : "LAST: BATTERY LOW (<12.2V)");
+    if (isActive)
+      snprintf(reason1, r1Sz, "V:%4.1fV I:%+4.0fA PWM:%u RPM:%u",
+               v, c, (unsigned)pwm, (unsigned)rpmVal);
+    else
+      snprintf(reason1, r1Sz, "CAPTURED %4.1fV %+4.0fA P%u @%u", v, c, (unsigned)pwm, (unsigned)rpmVal);
+    snprintf(reason2, r2Sz, "CHK ALT OUTPUT / LOAD / BATTERY");
+    break;
+  }
+}
+
+static void getChargeDiagExplanation(const ChargeLiveDiag &live,
+                                     const ChargeDiagInfo &chgSnap,
+                                     float vFilt, float iFilt, uint16_t rpmSnap,
+                                     bool hbOk,
+                                     char *banner, size_t bSz,
+                                     char *reason1, size_t r1Sz,
+                                     char *reason2, size_t r2Sz,
+                                     uint8_t &bannerBg, uint8_t &bannerFg)
+{
+  if (!hbOk)
+  {
+    bannerBg = COLOR_RED;
+    bannerFg = COLOR_WHITE;
+    snprintf(banner, bSz, "REGULATOR TASK HALTED!");
+    snprintf(reason1, r1Sz, "CORE 0 HEARTBEAT TIMED OUT");
+    snprintf(reason2, r2Sz, "CHECK I2C / REBOOT SYSTEM");
+    return;
+  }
+
+  if (live.active_cause != CHARGE_DIAG_NONE || live.relay_open || live.fault_flags != 0)
+  {
+    uint8_t cause = live.active_cause;
+    if (cause == CHARGE_DIAG_NONE)
+    {
+      if ((live.fault_flags & CHG_FLT_SENSOR_ERR) != 0)
+        cause = CHARGE_DIAG_TRIP_ADC;
+      else if (live.relay_open)
+        cause = (chgSnap.cause != CHARGE_DIAG_NONE && chgSnap.cause <= CHARGE_DIAG_TRIP_ADC)
+                    ? chgSnap.cause
+                    : CHARGE_DIAG_TRIP_OV;
+      else if ((live.fault_flags & CHG_FLT_SUST_OV) != 0)
+        cause = CHARGE_DIAG_SUST_OV;
+      else if ((live.fault_flags & CHG_FLT_UNRESP) != 0)
+        cause = CHARGE_DIAG_UNRESP;
+      else
+        cause = CHARGE_DIAG_BATT_LOW;
+    }
+
+    float useV = (cause <= CHARGE_DIAG_TRIP_ADC && chgSnap.cause == cause) ? chgSnap.voltage_v : vFilt;
+    float useC = (cause <= CHARGE_DIAG_TRIP_ADC && chgSnap.cause == cause) ? chgSnap.current_a : iFilt;
+    uint16_t usePwm = (cause <= CHARGE_DIAG_TRIP_ADC && chgSnap.cause == cause) ? chgSnap.field_pwm : live.field_pwm;
+    uint8_t useVErr = (live.adc_v_err != ADC_ERR_NONE) ? live.adc_v_err : chgSnap.adc_v_err;
+    uint8_t useCErr = (live.adc_c_err != ADC_ERR_NONE) ? live.adc_c_err : chgSnap.adc_c_err;
+    uint8_t useFails = (live.adc_fails > 0) ? live.adc_fails : chgSnap.raw_fails;
+
+    fillChargeFaultDetails(cause, true, useV, useC, usePwm,
+                           useVErr, useCErr, useFails,
+                           live.i2c_recoveries, rpmSnap,
+                           banner, bSz, reason1, r1Sz, reason2, r2Sz,
+                           bannerBg, bannerFg);
+    return;
+  }
+
+  if (currentState != STATE_RUNNING)
+  {
+    if (currentState == STATE_CRANKING)
+    {
+      bannerBg = COLOR_YELLOW;
+      bannerFg = COLOR_BLACK;
+      snprintf(banner, bSz, "CRANKING ENGINE...");
+      snprintf(reason1, r1Sz, "CHARGING STARTS 2s AFTER START");
+      snprintf(reason2, r2Sz, "WAIT FOR ENGINE TO RUN");
+      return;
+    }
+    if (chgSnap.cause != CHARGE_DIAG_NONE)
+    {
+      fillChargeFaultDetails(chgSnap.cause, false,
+                             chgSnap.voltage_v, chgSnap.current_a, chgSnap.field_pwm,
+                             chgSnap.adc_v_err, chgSnap.adc_c_err, chgSnap.raw_fails,
+                             live.i2c_recoveries, chgSnap.rpm,
+                             banner, bSz, reason1, r1Sz, reason2, r2Sz,
+                             bannerBg, bannerFg);
+      return;
+    }
+    bannerBg = COLOR_BLACK;
+    bannerFg = COLOR_CYAN;
+    snprintf(banner, bSz, "ENGINE OFF - NO ACTIVE FAULT");
+    snprintf(reason1, r1Sz, "ADC & RELAY OK - NO FAULT LOG");
+    snprintf(reason2, r2Sz, "BRAKE + TAP START TO LIVE TEST");
+    return;
+  }
+
+  switch (live.mode)
+  {
+  case CHG_MODE_SOFT_DELAY:
+    bannerBg = COLOR_BLACK;
+    bannerFg = COLOR_CYAN;
+    snprintf(banner, bSz, "SOFT-START DELAY (2s)");
+    snprintf(reason1, r1Sz, "WAITING POST-START STABILIZE");
+    snprintf(reason2, r2Sz, "EXCITATION RAMPS UP NEXT");
+    break;
+
+  case CHG_MODE_OV_CUT:
+    bannerBg = COLOR_RED;
+    bannerFg = COLOR_WHITE;
+    snprintf(banner, bSz, "OV FIELD CUT (>=14.2V)");
+    snprintf(reason1, r1Sz, "V:%4.1fV - FIELD CUT TO 0 PWM", vFilt);
+    snprintf(reason2, r2Sz, "CHECKING TRANSIENT RECOVERY");
+    break;
+
+  case CHG_MODE_OV_GUARD:
+    bannerBg = COLOR_YELLOW;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bSz, "OV GUARD TRIMMING (>14.0V)");
+    snprintf(reason1, r1Sz, "V:%4.1fV - REDUCING FIELD PWM", vFilt);
+    snprintf(reason2, r2Sz, "PREVENTING OVERVOLTAGE TRIP");
+    break;
+
+  case CHG_MODE_ACCEL_CUT:
+    bannerBg = COLOR_YELLOW;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bSz, "HIGH LOAD - FIELD CUT (0%%)");
+    snprintf(reason1, r1Sz, "LOW VACUUM: ALT DRAG DISABLED");
+    snprintf(reason2, r2Sz, "RESUMES ON THROTTLE LIFT");
+    break;
+
+  case CHG_MODE_AC_ZERO_CHG:
+    bannerBg = COLOR_YELLOW;
+    bannerFg = COLOR_BLACK;
+    snprintf(banner, bSz, "HIGH LOAD - A/C 0A CAP");
+    snprintf(reason1, r1Sz, "ALTERNATOR SUPPLYING A/C ONLY");
+    snprintf(reason2, r2Sz, "BATT CHARGE AT 0A LIMIT");
+    break;
+
+  case CHG_MODE_DFCO_REGEN:
+    bannerBg = COLOR_BLACK;
+    bannerFg = COLOR_CYAN;
+    snprintf(banner, bSz, "DFCO REGEN BOOST (28A MAX)");
+    snprintf(reason1, r1Sz, "OVERRUN DECEL ENERGY RECOVERY");
+    snprintf(reason2, r2Sz, "V:%4.1fV I:%+4.1fA PWM:%u",
+             vFilt, iFilt, (unsigned)live.field_pwm);
+    break;
+
+  case CHG_MODE_REGULATING:
+  default:
+    if (live.undercharge_pct > 0)
+    {
+      bannerBg = COLOR_YELLOW;
+      bannerFg = COLOR_BLACK;
+      snprintf(banner, bSz, "LOW OUTPUT - CHECKING ALT...");
+      snprintf(reason1, r1Sz, "SAT PWM:%u NO CHARGE (%u%%)",
+               (unsigned)live.field_pwm, (unsigned)live.undercharge_pct);
+      snprintf(reason2, r2Sz, "CHK BELT / BRUSHES / FIELD");
+    }
+    else if (live.field_pwm >= 900 && vFilt < 13.2f && rpmSnap < 1200)
+    {
+      bannerBg = COLOR_YELLOW;
+      bannerFg = COLOR_BLACK;
+      snprintf(banner, bSz, "IDLE SATURATED (LOW OUTPUT)");
+      snprintf(reason1, r1Sz, "PWM:%u V:%4.1fV AT %uRPM",
+               (unsigned)live.field_pwm, vFilt, (unsigned)rpmSnap);
+      snprintf(reason2, r2Sz, "REV >1200RPM TO TEST ALT/BELT");
+    }
+    else
+    {
+      bannerBg = COLOR_GREEN;
+      bannerFg = COLOR_BLACK;
+      snprintf(banner, bSz, "CHARGING OK");
+      snprintf(reason1, r1Sz, "V:%4.1fV I:%+4.1fA PWM:%u",
+               vFilt, iFilt, (unsigned)live.field_pwm);
+      snprintf(reason2, r2Sz, "REGULATING TO 13.6V TARGET");
+    }
+    break;
+  }
+}
+
+static void renderChargeDiagScreen(unsigned long now)
+{
+  static uint32_t lastSeqSeen = 0;
+
+  portENTER_CRITICAL(&dataMux);
+  float vFilt = voltage_filtered;
+  float iFilt = current_A_filtered;
+  uint16_t rpmSnap = rpm;
+  unsigned long lastFastSnap = lastFastPacketTime;
+  ChargeDiagInfo chgSnap = lastChargeDiag;
+  ChargeLiveDiag live = liveChargeDiag;
+  uint32_t hbSnap = last_regulator_heartbeat;
+  portEXIT_CRITICAL(&dataMux);
+
+  if (needsFullRedraw)
+  {
+    tv.fillScreen(COLOR_BLACK);
+    tv.setFont();
+    tv.setTextSize(1);
+
+    tv.setCursor(14, 18);
+    tv.setTextColor(COLOR_CYAN);
+    tv.print("CHARGE SYS DIAG");
+
+    tv.drawFastHLine(14, 31, 228, COLOR_GRAY);
+    tv.drawFastHLine(14, 73, 228, COLOR_GRAY);
+    tv.drawFastHLine(14, 174, 228, COLOR_GRAY);
+
+    needsFullRedraw = false;
+    lastDiagDrawMs = 0;
+    lastCountdownSec = -1;
+    lastSeqSeen = chgSnap.seq;
+  }
+
+  if (currentState == STATE_CRANKING || chgSnap.seq != lastSeqSeen)
+  {
+    subScreenStartMs = now;
+    lastSeqSeen = chgSnap.seq;
+  }
+
+  unsigned long elapsed = now - subScreenStartMs;
+  if (elapsed >= MENU_CHARGE_DIAG_TIMEOUT_MS)
+  {
+    closeMenu(now);
+    return;
+  }
+
+  if (lastDiagDrawMs == 0 || (now - lastDiagDrawMs >= 200UL))
+  {
+    lastDiagDrawMs = now;
+
+    // Header state tag
+    const char *stTag = getStateTag();
+    tv.fillRect(190, 16, 52, 12, COLOR_BLACK);
+    int16_t rx = 240 - (int16_t)(strlen(stTag) * 6);
+    tv.setCursor(rx, 18);
+    tv.setTextColor((currentState == STATE_CRANKING) ? COLOR_YELLOW
+                    : ((currentState == STATE_RUNNING) ? COLOR_GREEN : COLOR_CYAN),
+                    COLOR_BLACK);
+    tv.print(stTag);
+
+    bool hbOk = ((uint32_t)(now - hbSnap) < REGULATOR_HEARTBEAT_TIMEOUT_MS);
+    uint16_t pwmPct = (uint16_t)((live.field_pwm * 100UL + 511UL) / 1023UL);
+
+    char rowBuf[40];
+    snprintf(rowBuf, sizeof(rowBuf), "V:%4.1fV(13.6) I:%+5.1fA C:%+3.0fA",
+             vFilt, iFilt, live.i_cmd);
+    drawStartDiagTextLine(37, rowBuf, COLOR_WHITE);
+
+    snprintf(rowBuf, sizeof(rowBuf), "PWM:%4u(%3u%%) RPM:%4u RLY:%s",
+             (unsigned)live.field_pwm, (unsigned)pwmPct, (unsigned)rpmSnap,
+             live.relay_open ? "TRIP" : "OK");
+    drawStartDiagTextLine(49, rowBuf, live.relay_open ? COLOR_RED : COLOR_WHITE);
+
+    snprintf(rowBuf, sizeof(rowBuf), "ADC:%s/%s TRP:%u I2C:%u HB:%s",
+             adcErrShortStr(live.adc_v_err), adcErrShortStr(live.adc_c_err),
+             (unsigned)live.trip_count, (unsigned)live.i2c_recoveries,
+             hbOk ? "OK" : "DEAD");
+    uint8_t row3Color = (!hbOk || (live.fault_flags & CHG_FLT_SENSOR_ERR) != 0)
+                            ? COLOR_RED
+                            : ((live.trip_count > 0 || live.i2c_recoveries > 0) ? COLOR_YELLOW : COLOR_WHITE);
+    drawStartDiagTextLine(61, rowBuf, row3Color);
+
+    // Highlighted diagnosis banner + explanation
+    char banner[40];
+    char reason1[40];
+    char reason2[40];
+    uint8_t bannerBg = COLOR_BLACK;
+    uint8_t bannerFg = COLOR_CYAN;
+    getChargeDiagExplanation(live, chgSnap, vFilt, iFilt, rpmSnap, hbOk,
+                             banner, sizeof(banner),
+                             reason1, sizeof(reason1),
+                             reason2, sizeof(reason2),
+                             bannerBg, bannerFg);
+
+    tv.fillRect(14, 79, 228, 15, bannerBg);
+    tv.setCursor(18, 83);
+    tv.setTextColor(bannerFg, bannerBg);
+    tv.print(banner);
+
+    uint8_t r1Color = (bannerBg == COLOR_GREEN) ? COLOR_GREEN
+                      : ((bannerBg == COLOR_YELLOW) ? COLOR_YELLOW : COLOR_WHITE);
+    drawStartDiagTextLine(100, reason1, r1Color);
+    drawStartDiagTextLine(113, reason2, COLOR_GRAY);
+
+    // Last latched fault snapshot
+    if (chgSnap.cause == CHARGE_DIAG_NONE)
+    {
+      drawStartDiagTextLine(130, "LAST FAULT: NONE THIS SESSION", COLOR_GRAY);
+    }
+    else if (chgSnap.cause == CHARGE_DIAG_TRIP_ADC)
+    {
+      snprintf(rowBuf, sizeof(rowBuf), "LAST:ADC V:%s I:%s F:%u @%uRPM",
+               adcErrShortStr(chgSnap.adc_v_err),
+               adcErrShortStr(chgSnap.adc_c_err),
+               (unsigned)chgSnap.raw_fails,
+               (unsigned)chgSnap.rpm);
+      drawStartDiagTextLine(130, rowBuf, COLOR_YELLOW);
+    }
+    else
+    {
+      snprintf(rowBuf, sizeof(rowBuf), "LAST:%-4s %4.1fV %+3.0fA P%u @%u",
+               chargeCauseShortStr(chgSnap.cause),
+               chgSnap.voltage_v, chgSnap.current_a,
+               (unsigned)chgSnap.field_pwm, (unsigned)chgSnap.rpm);
+      drawStartDiagTextLine(130, rowBuf, COLOR_YELLOW);
+    }
+
+    // Mode + Unresponsive accumulator
+    snprintf(rowBuf, sizeof(rowBuf), "MODE:%-14s UNRESP:%3u%%",
+             chargeRegModeShortStr(live.mode),
+             (unsigned)live.undercharge_pct);
+    drawStartDiagTextLine(143, rowBuf, (live.undercharge_pct > 0) ? COLOR_YELLOW : COLOR_CYAN);
+
+    // Permission gate trace
+    bool engOn = (currentState == STATE_RUNNING);
+    bool dlyOk = engOn && (live.mode != CHG_MODE_SOFT_DELAY);
+    bool adcOk = live.raw_valid && ((live.fault_flags & CHG_FLT_SENSOR_ERR) == 0);
+    bool rlyOk = !live.relay_open;
+    bool canOk = isCanActiveState(currentState) &&
+                 isCanPacketFresh(now, lastFastSnap, FRONT_MCU_CAN_TIMEOUT_MS);
+    snprintf(rowBuf, sizeof(rowBuf), "ENG:%s DLY:%s ADC:%s RLY:%s CAN:%s",
+             engOn ? "ON" : "OF",
+             !engOn ? "--" : (dlyOk ? "OK" : "WT"),
+             adcOk ? "OK" : "NO",
+             rlyOk ? "OK" : "OP",
+             canOk ? "OK" : "OF");
+    drawStartDiagTextLine(156, rowBuf, COLOR_GRAY);
+
+    // Footer instruction
+    tv.fillRect(14, 182, 200, 12, COLOR_BLACK);
+    tv.setCursor(14, 184);
+    bool showNoBrake = (chargeDiagNoBrakeUntilMs != 0 &&
+                        (int32_t)(now - chargeDiagNoBrakeUntilMs) < 0);
+    if (currentState == STATE_CRANKING)
+    {
+      tv.setTextColor(COLOR_YELLOW, COLOR_BLACK);
+      tv.print("CRANKING ENGINE...");
+    }
+    else if (showNoBrake)
+    {
+      tv.setTextColor(COLOR_YELLOW, COLOR_BLACK);
+      tv.print("HOLD BRAKE TO START!");
+    }
+    else if (currentState == STATE_RUNNING)
+    {
+      tv.setTextColor(COLOR_GREEN, COLOR_BLACK);
+      tv.print("TAP/HOLD:EXIT  DRV:AUTO");
+    }
+    else
+    {
+      tv.setTextColor(COLOR_GRAY, COLOR_BLACK);
+      tv.print("BRK+TAP:START HOLD:EXIT");
+    }
+  }
+
+  unsigned long remainingMs = (elapsed < MENU_CHARGE_DIAG_TIMEOUT_MS)
+                                  ? (MENU_CHARGE_DIAG_TIMEOUT_MS - elapsed)
+                                  : 0;
+  int8_t remSec = (int8_t)((remainingMs + 999UL) / 1000UL);
+  if (remSec < 1)
+    remSec = 1;
+  if (remSec != lastCountdownSec)
+  {
+    lastCountdownSec = remSec;
+    char cdBuf[10];
+    snprintf(cdBuf, sizeof(cdBuf), "%2ds", (int)remSec);
+    tv.fillRect(216, 184, 28, 8, COLOR_BLACK);
+    tv.setCursor(218, 184);
+    tv.setTextColor(COLOR_CYAN, COLOR_BLACK);
+    tv.print(cdBuf);
+  }
+}
+
 void updateAndRenderMenu(unsigned long now)
 {
   if (menuMode == MENU_CLOSED)
     return;
 
   // Safety auto-exit if engine starts or vehicle moves
-  if (currentState == STATE_RUNNING ||
-      currentState == STATE_CRANKING ||
+  if (spd > 0 ||
       currentState == STATE_AUTO_STOP ||
-      spd > 0)
+      (menuMode != MENU_START_DIAG && menuMode != MENU_CHARGE_DIAG &&
+       (currentState == STATE_RUNNING || currentState == STATE_CRANKING)))
   {
     closeMenu(now);
     return;
@@ -968,6 +1997,12 @@ void updateAndRenderMenu(unsigned long now)
     break;
   case MENU_PAIRING:
     renderPairingScreen(now);
+    break;
+  case MENU_START_DIAG:
+    renderStartDiagScreen(now);
+    break;
+  case MENU_CHARGE_DIAG:
+    renderChargeDiagScreen(now);
     break;
   default:
     closeMenu(now);

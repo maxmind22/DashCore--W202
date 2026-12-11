@@ -189,6 +189,8 @@ void regulatorTask(void *pvParameters) {
   uint16_t latched_trip_pwm = 0;
   uint8_t prev_diag_cause = CHARGE_DIAG_NONE;
   uint32_t charge_diag_seq = 0;
+  uint16_t trip_count = 0;
+  uint16_t i2c_recovery_count = 0;
 
   const float voltage_alpha = VOLTAGE_EMA_ALPHA;
   const float current_sensor_offset_mv = CURRENT_SENSOR_OFFSET_MV;
@@ -323,6 +325,9 @@ void regulatorTask(void *pvParameters) {
                                ((uint32_t)(rec_now - sensor_fail_start_ms) >= 1500UL) &&
                                (last_i2c_recovery_ms == 0 || (uint32_t)(rec_now - last_i2c_recovery_ms) >= 1500UL);
       if (consecutive_failures > 50 || time_for_recovery) {
+        if (i2c_recovery_count < 65535U) {
+          i2c_recovery_count++;
+        }
         // I2C Bus Recovery
         Wire.end();
         vTaskDelay(pdMS_TO_TICKS(10)); // Yield CPU properly instead of blocking delay()
@@ -395,6 +400,9 @@ void regulatorTask(void *pvParameters) {
     bool new_trip_edge = (trip_condition && !relay_trip_active);
 
     if (new_trip_edge) {
+      if (trip_count < 65535U) {
+        trip_count++;
+      }
       if (trip_ov && trip_oc) {
         latched_trip_cause = CHARGE_DIAG_TRIP_OVOC;
       } else if (trip_ov) {
@@ -1011,11 +1019,55 @@ void regulatorTask(void *pvParameters) {
       last_fuel_time = current_micros;
     }
 
+    ChargeLiveDiag next_live = {};
+    if (relay_latched) {
+      next_live.mode = CHG_MODE_TRIP_RELAY;
+    } else if (sensor_error) {
+      next_live.mode = CHG_MODE_SENSOR_ERR;
+    } else if (!engine_charging_allowed) {
+      next_live.mode = CHG_MODE_OFF_ENG_STOP;
+    } else if (delay_active) {
+      next_live.mode = CHG_MODE_SOFT_DELAY;
+    } else if (v_fast_med >= REGULATOR_V_EMERGENCY) {
+      next_live.mode = CHG_MODE_OV_CUT;
+    } else if (field_cutoff_active) {
+      next_live.mode = CHG_MODE_ACCEL_CUT;
+    } else if (ov_guard_active) {
+      next_live.mode = CHG_MODE_OV_GUARD;
+    } else if (ac_zero_charge_active) {
+      next_live.mode = CHG_MODE_AC_ZERO_CHG;
+    } else if (dfco_regen_active) {
+      next_live.mode = CHG_MODE_DFCO_REGEN;
+    } else {
+      next_live.mode = CHG_MODE_REGULATING;
+    }
+
+    if (severe_warning) next_live.fault_flags |= CHG_FLT_RELAY_TRIP;
+    if (sensor_error) next_live.fault_flags |= CHG_FLT_SENSOR_ERR;
+    if (overvoltage_latched) next_live.fault_flags |= CHG_FLT_SUST_OV;
+    if (unresponsiveness_fault) next_live.fault_flags |= CHG_FLT_UNRESP;
+    if (battery_low_fault) next_live.fault_flags |= CHG_FLT_BATT_LOW;
+
+    next_live.active_cause = next_diag_cause;
+    next_live.adc_v_err = last_adc_v_err;
+    next_live.adc_c_err = last_adc_c_err;
+    next_live.adc_fails = (consecutive_failures <= 255) ? (uint8_t)consecutive_failures : 255U;
+    uint32_t unresp_pct = (undercharging_accum_ms * 100UL) / CHARGE_UNDERCHARGE_PERSIST_MS;
+    next_live.undercharge_pct = (unresp_pct <= 100UL) ? (uint8_t)unresp_pct : 100U;
+    next_live.relay_open = relay_latched;
+    next_live.raw_valid = raw_sample_valid;
+    next_live.field_pwm = (uint16_t)field_pwm;
+    next_live.trip_count = trip_count;
+    next_live.i2c_recoveries = i2c_recovery_count;
+    next_live.i_cmd = hard_reset ? 0.0f : i_cmd;
+    next_live.v_ctrl = v_fast_med;
+
     // --- 11. Write Shared Variables Atomically ---
     portENTER_CRITICAL(&dataMux);
     voltage_filtered = new_v;
     current_A_filtered = new_c;
     charge_state = next_charge_state;
+    liveChargeDiag = next_live;
     if (publish_diag) {
       lastChargeDiag = next_diag;
     }

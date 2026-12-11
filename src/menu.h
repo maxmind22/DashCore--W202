@@ -4,6 +4,9 @@ void loadSettingsFromNVS();
 void saveSettingsToNVS();
 
 bool isMenuActive();
+bool isStartDiagActive();
+bool isChargeDiagActive();
+void notifyChargeDiagNoBrake(unsigned long now);
 bool consumeMenuJustClosed();
 
 void openMenu(unsigned long now);

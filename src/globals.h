@@ -99,6 +99,7 @@ extern volatile TaskHandle_t regulatorTaskHandle;
 extern volatile int16_t ads_fuel;
 extern volatile uint8_t charge_state;
 extern ChargeDiagInfo lastChargeDiag;
+extern ChargeLiveDiag liveChargeDiag;
 extern volatile uint32_t last_regulator_heartbeat;
 extern volatile uint16_t rpm;
 

@@ -94,6 +94,7 @@ volatile TaskHandle_t regulatorTaskHandle = nullptr;
 volatile int16_t ads_fuel = 0;
 volatile uint8_t charge_state = 0;
 ChargeDiagInfo lastChargeDiag = {};
+ChargeLiveDiag liveChargeDiag = {};
 volatile uint32_t last_regulator_heartbeat = 0;
 volatile uint16_t rpm = 0;
 

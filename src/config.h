@@ -180,6 +180,44 @@ struct ChargeDiagInfo
   uint16_t rpm;       // Engine RPM at trigger
   uint32_t seq;       // Incremented whenever a new fault snapshot is captured
 };
+
+enum ChargeRegMode : uint8_t
+{
+  CHG_MODE_OFF_ENG_STOP = 0,
+  CHG_MODE_SOFT_DELAY   = 1,
+  CHG_MODE_TRIP_RELAY   = 2,
+  CHG_MODE_SENSOR_ERR   = 3,
+  CHG_MODE_OV_CUT       = 4,
+  CHG_MODE_ACCEL_CUT    = 5,
+  CHG_MODE_AC_ZERO_CHG  = 6,
+  CHG_MODE_OV_GUARD     = 7,
+  CHG_MODE_DFCO_REGEN   = 8,
+  CHG_MODE_REGULATING   = 9
+};
+
+constexpr uint8_t CHG_FLT_RELAY_TRIP = (1U << 0);
+constexpr uint8_t CHG_FLT_SENSOR_ERR = (1U << 1);
+constexpr uint8_t CHG_FLT_SUST_OV    = (1U << 2);
+constexpr uint8_t CHG_FLT_UNRESP     = (1U << 3);
+constexpr uint8_t CHG_FLT_BATT_LOW   = (1U << 4);
+
+struct ChargeLiveDiag
+{
+  uint8_t mode;
+  uint8_t fault_flags;
+  uint8_t active_cause;
+  uint8_t adc_v_err;
+  uint8_t adc_c_err;
+  uint8_t adc_fails;
+  uint8_t undercharge_pct;
+  bool relay_open;
+  bool raw_valid;
+  uint16_t field_pwm;
+  uint16_t trip_count;
+  uint16_t i2c_recoveries;
+  float i_cmd;
+  float v_ctrl;
+};
 #define CAN_HEALTH_SEND_INTERVAL_MS 200
 #define REGULATOR_HEARTBEAT_TIMEOUT_MS 500
 #define DISPLAY_METRICS_UPDATE_MS 250
@@ -391,6 +429,9 @@ constexpr unsigned long MENU_BTN_COOLDOWN_MS = 150UL;      // Snappy tap cooldow
 constexpr unsigned long MENU_CONFIRM_MS = 1500UL;          // Confirmation banner duration
 constexpr unsigned long MENU_DIAG_TIMEOUT_MS = 30000UL;    // Diagnostics sub-screen timeout
 constexpr unsigned long MENU_PAIR_TIMEOUT_MS = 60000UL;    // BLE pairing sub-screen timeout
+constexpr unsigned long MENU_START_DIAG_TIMEOUT_MS = 60000UL; // Push-start diagnostic screen inactivity timeout
+constexpr unsigned long MENU_START_DIAG_SUCCESS_HOLD_MS = 3500UL; // Auto-exit delay after successful start
+constexpr unsigned long MENU_CHARGE_DIAG_TIMEOUT_MS = 60000UL; // Charging diagnostic screen timeout
 constexpr unsigned long MAX_CRANK_TIME_MS = 5000;
 constexpr unsigned long BRAKE_CHECK_SETTLE_MS = 100; // Window (ms) to energize and continuously sample brake circuit
 
