@@ -617,6 +617,7 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
     accumulated_dfco_saved_us += saved_dfco_us;
     accumulated_auto_stop_ms += saved_auto_stop_ms;
     dfco_cut_state = rx_dfco;
+    eco_cut_state = rx_eco_cut;
     injector_state = new_inj_state;
     can_rx_dropped_frames += seq_dropped;
     lastFastPacketTime = rxNow;
@@ -887,6 +888,7 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
 
     uint16_t raw_vac_x100 = (uint16_t)(msg.data[0] | (msg.data[1] << 8));
     uint16_t raw_baro_x100 = (uint16_t)(msg.data[2] | (msg.data[3] << 8));
+    uint16_t rx_map_adc = (uint16_t)(msg.data[4] | (msg.data[5] << 8));
     bool rx_map_fault = (msg.data[6] != 0);
 
     float parsed_vac = (float)raw_vac_x100 / 100.0f;
@@ -926,6 +928,7 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
 
     portENTER_CRITICAL(&dataMux);
     map_sensor_fault = rx_map_fault;
+    front_map_adc = rx_map_adc;
     vacuum_psi = (!rx_map_fault && rpm > 0) ? parsed_vac : 0.0f;
     if (baro_in_range)
     {
@@ -956,11 +959,14 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
     int16_t rx_temp = (int16_t)rawAdcToTempC(rx_raw2);
     uint8_t rx_oil = msg.data[2] ? 1 : 0;
     uint8_t rx_ac = msg.data[3] ? 1 : 0;
+    uint8_t rx_fan_duty = msg.data[4];
 
     portENTER_CRITICAL(&dataMux);
     temp_out = rx_temp;
+    front_temp_adc = rx_raw2;
     oil_level_t = rx_oil;
     ac_switch_state = rx_ac;
+    front_fan_duty = rx_fan_duty;
     can_rx_dropped_frames += seq_dropped;
     lastEnvPacketTime = rxNow;
     lastPacketTime = rxNow;
@@ -1036,15 +1042,19 @@ static void canRxTask(void *pvParameters)
       lastEnvPacketTime = 0;
       lastInjPacketTime = 0;
       temp_out = 40;
+      front_temp_adc = 0;
       rpm = 0;
       spd_t = 0;
       oil_level_t = 0;
       ac_switch_state = 0;
+      front_fan_duty = 0;
       th_switch_state = 1;
       map_sensor_fault = false;
+      front_map_adc = 0;
       vacuum_psi = 0.0f;
       injector_state = 0;
       dfco_cut_state = 0;
+      eco_cut_state = 0;
       live_inj_duty_cycle = 0.0f;
       live_net_pulse_us = 2000.0f;
       live_inj_us_per_psi = cl_inj_us_per_psi;
@@ -1057,6 +1067,7 @@ static void canRxTask(void *pvParameters)
         spd_t = 0;
         injector_state = 0;
         dfco_cut_state = 0;
+        eco_cut_state = 0;
         live_inj_duty_cycle = 0.0f;
         live_net_pulse_us = 2000.0f;
         live_inj_us_per_psi = cl_inj_us_per_psi;
@@ -1071,14 +1082,17 @@ static void canRxTask(void *pvParameters)
       if (!isCanPacketFresh(nowMs, lastVacPacketTime, FRONT_MCU_CAN_TIMEOUT_MS))
       {
         vacuum_psi = 0.0f;
+        front_map_adc = 0;
         live_inj_us_per_psi = cl_inj_us_per_psi;
         vacTimedOut = true;
       }
       if (!isCanPacketFresh(nowMs, lastEnvPacketTime, FRONT_MCU_TIMEOUT_MS))
       {
         temp_out = 40;
+        front_temp_adc = 0;
         oil_level_t = 0;
         ac_switch_state = 0;
+        front_fan_duty = 0;
       }
     }
     portEXIT_CRITICAL(&dataMux);

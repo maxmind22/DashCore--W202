@@ -91,12 +91,18 @@ extern bool oil_on;
 extern bool temp_on;
 extern volatile uint8_t injector_state;
 extern volatile uint8_t dfco_cut_state;
+extern volatile uint8_t eco_cut_state;
 extern volatile uint8_t th_switch_state;
 
 extern volatile float voltage_filtered;
 extern volatile float current_A_filtered;
+extern volatile int16_t ads_v_raw;
+extern volatile int16_t ads_i_raw;
 extern volatile TaskHandle_t regulatorTaskHandle;
 extern volatile int16_t ads_fuel;
+extern volatile uint16_t front_map_adc;
+extern volatile uint16_t front_temp_adc;
+extern volatile uint8_t front_fan_duty;
 extern volatile uint8_t charge_state;
 extern ChargeDiagInfo lastChargeDiag;
 extern ChargeLiveDiag liveChargeDiag;

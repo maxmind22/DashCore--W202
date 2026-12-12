@@ -1066,6 +1066,12 @@ void regulatorTask(void *pvParameters) {
     portENTER_CRITICAL(&dataMux);
     voltage_filtered = new_v;
     current_A_filtered = new_c;
+    if (v_ok) {
+      ads_v_raw = voltage_raw;
+    }
+    if (c_ok) {
+      ads_i_raw = current_raw_t;
+    }
     charge_state = next_charge_state;
     liveChargeDiag = next_live;
     if (publish_diag) {

@@ -6,6 +6,7 @@ void saveSettingsToNVS();
 bool isMenuActive();
 bool isStartDiagActive();
 bool isChargeDiagActive();
+bool isSensorDiagActive();
 void notifyChargeDiagNoBrake(unsigned long now);
 bool consumeMenuJustClosed();
 

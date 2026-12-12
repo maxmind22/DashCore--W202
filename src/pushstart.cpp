@@ -576,7 +576,8 @@ void processPushStart(unsigned long now)
   bool menuOpen = isMenuActive();
   bool startDiagMode = isStartDiagActive();
   bool chargeDiagMode = isChargeDiagActive();
-  bool diagAllowStart = (startDiagMode || chargeDiagMode);
+  bool sensorDiagMode = isSensorDiagActive();
+  bool diagAllowStart = (startDiagMode || chargeDiagMode || sensorDiagMode);
   bool diagBusy = (startDiagMode &&
                    (currentState == STATE_CRANKING ||
                     startDiag.stage == START_DIAG_BRAKE_CHECK ||
@@ -584,7 +585,7 @@ void processPushStart(unsigned long now)
                     startDiag.stage == START_DIAG_WAIT_SPINDOWN ||
                     startDiag.stage == START_DIAG_CRANKING ||
                     startDiag.stage == START_DIAG_WAIT_RESULT)) ||
-                  (chargeDiagMode &&
+                  ((chargeDiagMode || sensorDiagMode) &&
                    (currentState == STATE_CRANKING ||
                     standbyBrakeCheckPending ||
                     accBrakeCheckPending));

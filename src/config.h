@@ -432,6 +432,7 @@ constexpr unsigned long MENU_PAIR_TIMEOUT_MS = 60000UL;    // BLE pairing sub-sc
 constexpr unsigned long MENU_START_DIAG_TIMEOUT_MS = 60000UL; // Push-start diagnostic screen inactivity timeout
 constexpr unsigned long MENU_START_DIAG_SUCCESS_HOLD_MS = 3500UL; // Auto-exit delay after successful start
 constexpr unsigned long MENU_CHARGE_DIAG_TIMEOUT_MS = 60000UL; // Charging diagnostic screen timeout
+constexpr unsigned long MENU_SENSOR_DIAG_TIMEOUT_MS = 60000UL; // Live sensors diagnostic screen timeout
 constexpr unsigned long MAX_CRANK_TIME_MS = 5000;
 constexpr unsigned long BRAKE_CHECK_SETTLE_MS = 100; // Window (ms) to energize and continuously sample brake circuit
 

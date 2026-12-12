@@ -8,6 +8,7 @@
 #include <Preferences.h>
 #include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -30,16 +31,19 @@ enum MenuMode : uint8_t
 {
   MENU_CLOSED = 0,
   MENU_LIST,
+  MENU_DIAG_LIST,
   MENU_CONFIRM,
   MENU_DIAGNOSTICS,
   MENU_PAIRING,
   MENU_START_DIAG,
-  MENU_CHARGE_DIAG
+  MENU_CHARGE_DIAG,
+  MENU_SENSOR_DIAG
 };
 
 enum MenuItemId : uint8_t
 {
   MENU_ITEM_EXIT = 0,
+  MENU_ITEM_BACK,
   MENU_ITEM_AUTO_LOCK,
   MENU_ITEM_RESET_TRIP,
   MENU_ITEM_VALET_MODE,
@@ -47,9 +51,10 @@ enum MenuItemId : uint8_t
   MENU_ITEM_SLEEP_6H,
   MENU_ITEM_PAIR_PHONE,
   MENU_ITEM_DIAGNOSTICS,
+  MENU_ITEM_SYS_DIAG,
+  MENU_ITEM_SENSORS,
   MENU_ITEM_START_DIAG,
-  MENU_ITEM_CHARGE_DIAG,
-  MENU_ITEM_COUNT
+  MENU_ITEM_CHARGE_DIAG
 };
 
 struct MenuItemDef
@@ -59,7 +64,7 @@ struct MenuItemDef
   bool allowedInValet;
 };
 
-static constexpr MenuItemDef kMenuItems[MENU_ITEM_COUNT] = {
+static constexpr MenuItemDef kMainMenuItems[] = {
     {MENU_ITEM_EXIT, "EXIT", true},
     {MENU_ITEM_AUTO_LOCK, "AUTO-LOCK", false},
     {MENU_ITEM_RESET_TRIP, "RESET TRIP", false},
@@ -68,17 +73,31 @@ static constexpr MenuItemDef kMenuItems[MENU_ITEM_COUNT] = {
     {MENU_ITEM_SLEEP_6H, "SLEEP 6 HRS", false},
     {MENU_ITEM_PAIR_PHONE, "PAIR PHONE", false},
     {MENU_ITEM_DIAGNOSTICS, "DIAGNOSTICS", true},
-    {MENU_ITEM_START_DIAG, "START DIAG", true},
-    {MENU_ITEM_CHARGE_DIAG, "CHARGE DIAG", true},
 };
 
-static bool isMenuItemAllowed(uint8_t idx)
+static constexpr MenuItemDef kDiagMenuItems[] = {
+    {MENU_ITEM_BACK, "BACK", true},
+    {MENU_ITEM_SYS_DIAG, "SYSTEM DIAG", true},
+    {MENU_ITEM_SENSORS, "LIVE SENSORS", true},
+    {MENU_ITEM_START_DIAG, "START DIAG", true},
+    {MENU_ITEM_CHARGE_DIAG, "CHARGE DIAG", true},
+    {MENU_ITEM_EXIT, "EXIT", true},
+};
+
+static constexpr uint8_t MAIN_MENU_ITEM_COUNT =
+    (uint8_t)(sizeof(kMainMenuItems) / sizeof(kMainMenuItems[0]));
+static constexpr uint8_t DIAG_MENU_ITEM_COUNT =
+    (uint8_t)(sizeof(kDiagMenuItems) / sizeof(kDiagMenuItems[0]));
+
+static const MenuItemDef *getActiveMenuItems(uint8_t &outCount);
+
+static bool isMenuItemAllowed(const MenuItemDef *items, uint8_t count, uint8_t idx)
 {
-  if (idx >= MENU_ITEM_COUNT)
+  if (idx >= count)
   {
     return false;
   }
-  return (!setting_valet_mode) || isOwnerAuthenticated() || kMenuItems[idx].allowedInValet;
+  return (!setting_valet_mode) || isOwnerAuthenticated() || items[idx].allowedInValet;
 }
 
 static MenuMode menuMode = MENU_CLOSED;
@@ -143,6 +162,11 @@ bool isChargeDiagActive()
   return menuMode == MENU_CHARGE_DIAG;
 }
 
+bool isSensorDiagActive()
+{
+  return menuMode == MENU_SENSOR_DIAG;
+}
+
 void notifyChargeDiagNoBrake(unsigned long now)
 {
   chargeDiagNoBrakeUntilMs = now + 2500UL;
@@ -154,6 +178,28 @@ bool consumeMenuJustClosed()
   bool closed = menuJustClosed;
   menuJustClosed = false;
   return closed;
+}
+
+static const MenuItemDef *getActiveMenuItems(uint8_t &outCount)
+{
+  if (menuMode == MENU_DIAG_LIST)
+  {
+    outCount = DIAG_MENU_ITEM_COUNT;
+    return kDiagMenuItems;
+  }
+  outCount = MAIN_MENU_ITEM_COUNT;
+  return kMainMenuItems;
+}
+
+static void enterListMode(MenuMode mode, unsigned long now)
+{
+  menuMode = mode;
+  selectedIndex = 0;
+  scrollOffset = 0;
+  selectStartMs = now;
+  needsFullRedraw = true;
+  lastCountdownSec = -1;
+  lastBarFillW = -1;
 }
 
 static void showConfirmScreen(const char *msg, unsigned long now)
@@ -171,14 +217,8 @@ void openMenu(unsigned long now)
     startOwnerPassiveScanForValet();
     now = millis();
   }
-  menuMode = MENU_LIST;
-  selectedIndex = 0;
-  scrollOffset = 0;
-  selectStartMs = now;
-  needsFullRedraw = true;
+  enterListMode(MENU_LIST, now);
   menuJustClosed = false;
-  lastCountdownSec = -1;
-  lastBarFillW = -1;
   playMenuTone(1, 80, 0, now);
 }
 
@@ -199,12 +239,14 @@ void closeMenu(unsigned long now)
 
 void onMenuShortPress(unsigned long now)
 {
-  if (menuMode == MENU_LIST)
+  if (menuMode == MENU_LIST || menuMode == MENU_DIAG_LIST)
   {
-    for (uint8_t step = 0; step < MENU_ITEM_COUNT; step++)
+    uint8_t count = 0;
+    const MenuItemDef *items = getActiveMenuItems(count);
+    for (uint8_t step = 0; step < count; step++)
     {
-      selectedIndex = (uint8_t)((selectedIndex + 1) % MENU_ITEM_COUNT);
-      if (isMenuItemAllowed(selectedIndex))
+      selectedIndex = (uint8_t)((selectedIndex + 1) % count);
+      if (isMenuItemAllowed(items, count, selectedIndex))
       {
         break;
       }
@@ -223,7 +265,7 @@ void onMenuShortPress(unsigned long now)
     lastBarFillW = -1;
     playMenuTone(1, 30, 0, now);
   }
-  else if (menuMode == MENU_DIAGNOSTICS || menuMode == MENU_CONFIRM || menuMode == MENU_PAIRING || menuMode == MENU_START_DIAG || menuMode == MENU_CHARGE_DIAG)
+  else if (menuMode == MENU_DIAGNOSTICS || menuMode == MENU_CONFIRM || menuMode == MENU_PAIRING || menuMode == MENU_START_DIAG || menuMode == MENU_CHARGE_DIAG || menuMode == MENU_SENSOR_DIAG)
   {
     playMenuTone(1, 50, 0, now);
     closeMenu(now);
@@ -266,6 +308,10 @@ static void getItemValueStr(MenuItemId id, char *out, size_t outSize, uint8_t &o
     snprintf(out, outSize, "ESC");
     outColor = COLOR_CYAN;
     break;
+  case MENU_ITEM_BACK:
+    snprintf(out, outSize, " < ");
+    outColor = COLOR_CYAN;
+    break;
   case MENU_ITEM_AUTO_LOCK:
     snprintf(out, outSize, setting_auto_lock ? "ON " : "OFF");
     outColor = setting_auto_lock ? COLOR_GREEN : COLOR_GRAY;
@@ -288,6 +334,8 @@ static void getItemValueStr(MenuItemId id, char *out, size_t outSize, uint8_t &o
     break;
   case MENU_ITEM_PAIR_PHONE:
   case MENU_ITEM_DIAGNOSTICS:
+  case MENU_ITEM_SYS_DIAG:
+  case MENU_ITEM_SENSORS:
   case MENU_ITEM_START_DIAG:
   case MENU_ITEM_CHARGE_DIAG:
     snprintf(out, outSize, " > ");
@@ -302,19 +350,26 @@ static void getItemValueStr(MenuItemId id, char *out, size_t outSize, uint8_t &o
 
 static void activateSelectedItem(unsigned long now)
 {
-  if (!isMenuItemAllowed(selectedIndex))
+  uint8_t count = 0;
+  const MenuItemDef *items = getActiveMenuItems(count);
+  if (!isMenuItemAllowed(items, count, selectedIndex))
   {
     playMenuTone(2, 100, 100, now);
     showConfirmScreen("LOCKED: VALET MODE", now);
     return;
   }
 
-  MenuItemId id = kMenuItems[selectedIndex].id;
+  MenuItemId id = items[selectedIndex].id;
   switch (id)
   {
   case MENU_ITEM_EXIT:
     playMenuTone(1, 50, 0, now);
     closeMenu(now);
+    break;
+
+  case MENU_ITEM_BACK:
+    playMenuTone(1, 50, 0, now);
+    enterListMode(MENU_LIST, now);
     break;
 
   case MENU_ITEM_AUTO_LOCK:
@@ -383,7 +438,21 @@ static void activateSelectedItem(unsigned long now)
 
   case MENU_ITEM_DIAGNOSTICS:
     playMenuTone(1, 60, 0, now);
+    enterListMode(MENU_DIAG_LIST, now);
+    break;
+
+  case MENU_ITEM_SYS_DIAG:
+    playMenuTone(1, 60, 0, now);
     menuMode = MENU_DIAGNOSTICS;
+    subScreenStartMs = now;
+    lastDiagDrawMs = 0;
+    needsFullRedraw = true;
+    lastCountdownSec = -1;
+    break;
+
+  case MENU_ITEM_SENSORS:
+    playMenuTone(1, 60, 0, now);
+    menuMode = MENU_SENSOR_DIAG;
     subScreenStartMs = now;
     lastDiagDrawMs = 0;
     needsFullRedraw = true;
@@ -455,12 +524,16 @@ static void renderMenuList(unsigned long now)
   unsigned long elapsed = now - selectStartMs;
   if (elapsed >= MENU_ACTIVATE_MS)
   {
+    MenuMode prevMode = menuMode;
     activateSelectedItem(now);
-    if (menuMode != MENU_LIST)
+    if (menuMode != prevMode)
     {
       return;
     }
   }
+
+  uint8_t itemCount = 0;
+  const MenuItemDef *items = getActiveMenuItems(itemCount);
 
   if (needsFullRedraw)
   {
@@ -470,12 +543,20 @@ static void renderMenuList(unsigned long now)
 
     // Header
     tv.setCursor(16, 18);
-    tv.setTextColor(setting_valet_mode ? COLOR_YELLOW : COLOR_WHITE);
-    tv.print(setting_valet_mode ? "MENU (VALET)" : "SETTINGS MENU");
+    if (menuMode == MENU_DIAG_LIST)
+    {
+      tv.setTextColor(COLOR_CYAN);
+      tv.print("DIAGNOSTICS");
+    }
+    else
+    {
+      tv.setTextColor(setting_valet_mode ? COLOR_YELLOW : COLOR_WHITE);
+      tv.print(setting_valet_mode ? "MENU (VALET)" : "SETTINGS MENU");
+    }
 
     char hdrRight[20];
     snprintf(hdrRight, sizeof(hdrRight), "%s %u/%u",
-             getStateTag(), (unsigned)(selectedIndex + 1), (unsigned)MENU_ITEM_COUNT);
+             getStateTag(), (unsigned)(selectedIndex + 1), (unsigned)itemCount);
     int16_t rx = 240 - (int16_t)(strlen(hdrRight) * 6);
     tv.setCursor(rx, 18);
     tv.setTextColor(COLOR_CYAN);
@@ -495,12 +576,12 @@ static void renderMenuList(unsigned long now)
     for (uint8_t row = 0; row < MENU_VISIBLE_ROWS; row++)
     {
       uint8_t idx = (uint8_t)(scrollOffset + row);
-      if (idx >= MENU_ITEM_COUNT)
+      if (idx >= itemCount)
         break;
 
       int16_t y = (int16_t)(38 + row * 16);
       bool selected = (idx == selectedIndex);
-      bool allowed = isMenuItemAllowed(idx);
+      bool allowed = isMenuItemAllowed(items, itemCount, idx);
 
       char valStr[10];
       uint8_t valColor = COLOR_WHITE;
@@ -511,7 +592,7 @@ static void renderMenuList(unsigned long now)
       }
       else
       {
-        getItemValueStr(kMenuItems[idx].id, valStr, sizeof(valStr), valColor);
+        getItemValueStr(items[idx].id, valStr, sizeof(valStr), valColor);
       }
 
       if (selected)
@@ -521,7 +602,7 @@ static void renderMenuList(unsigned long now)
         tv.setCursor(18, y);
         tv.print(">");
         tv.setCursor(28, y);
-        tv.print(kMenuItems[idx].label);
+        tv.print(items[idx].label);
         if (valStr[0] != '\0')
         {
           tv.setCursor(204, y);
@@ -532,7 +613,7 @@ static void renderMenuList(unsigned long now)
       {
         tv.setTextColor(allowed ? COLOR_WHITE : COLOR_GRAY);
         tv.setCursor(28, y);
-        tv.print(kMenuItems[idx].label);
+        tv.print(items[idx].label);
         if (valStr[0] != '\0')
         {
           tv.setTextColor(valColor);
@@ -543,7 +624,7 @@ static void renderMenuList(unsigned long now)
     }
 
     // Scroll-down indicator if needed
-    if (scrollOffset + MENU_VISIBLE_ROWS < MENU_ITEM_COUNT)
+    if (scrollOffset + MENU_VISIBLE_ROWS < itemCount)
     {
       tv.setCursor(236, 168);
       tv.setTextColor(COLOR_CYAN);
@@ -565,6 +646,7 @@ static void renderMenuList(unsigned long now)
     lastBarFillW = -1;
   }
 
+  MenuItemId selId = items[selectedIndex].id;
   unsigned long remainingMs = (elapsed < MENU_ACTIVATE_MS) ? (MENU_ACTIVATE_MS - elapsed) : 0;
   int8_t remSec = (int8_t)((remainingMs + 999UL) / 1000UL);
   if (remSec < 1)
@@ -573,7 +655,8 @@ static void renderMenuList(unsigned long now)
   {
     lastCountdownSec = remSec;
     char cdBuf[12];
-    const char *verb = (kMenuItems[selectedIndex].id == MENU_ITEM_EXIT) ? "EXIT" : "ACT";
+    const char *verb = (selId == MENU_ITEM_EXIT) ? "EXIT"
+                       : ((selId == MENU_ITEM_BACK) ? "BACK" : "ACT");
     snprintf(cdBuf, sizeof(cdBuf), "%s: %ds", verb, (int)remSec);
     tv.fillRect(178, 184, 64, 8, COLOR_BLACK);
     tv.setCursor(184, 184);
@@ -581,7 +664,7 @@ static void renderMenuList(unsigned long now)
     tv.print(cdBuf);
   }
 
-  uint8_t barColor = (kMenuItems[selectedIndex].id == MENU_ITEM_EXIT) ? COLOR_CYAN : COLOR_YELLOW;
+  uint8_t barColor = (selId == MENU_ITEM_EXIT || selId == MENU_ITEM_BACK) ? COLOR_CYAN : COLOR_YELLOW;
   drawProgressBar(elapsed, MENU_ACTIVATE_MS, barColor, false);
 }
 
@@ -1966,6 +2049,324 @@ static void renderChargeDiagScreen(unsigned long now)
   }
 }
 
+static void renderSensorDiagScreen(unsigned long now)
+{
+  static uint8_t lastStateDrawn = 255;
+
+  if (needsFullRedraw)
+  {
+    tv.fillScreen(COLOR_BLACK);
+    tv.setFont();
+    tv.setTextSize(1);
+
+    tv.setCursor(14, 18);
+    tv.setTextColor(COLOR_CYAN);
+    tv.print("LIVE SENSORS");
+
+    tv.drawFastHLine(14, 29, 228, COLOR_GRAY);
+    tv.drawFastHLine(14, 82, 228, COLOR_GRAY);
+    tv.drawFastHLine(14, 174, 228, COLOR_GRAY);
+
+    needsFullRedraw = false;
+    lastDiagDrawMs = 0;
+    lastCountdownSec = -1;
+    lastStateDrawn = 255;
+  }
+
+  bool stateChanged = (lastStateDrawn != 255) && ((uint8_t)currentState != lastStateDrawn);
+  if (currentState == STATE_CRANKING || stateChanged)
+  {
+    subScreenStartMs = now;
+  }
+
+  unsigned long elapsed = now - subScreenStartMs;
+  if (elapsed >= MENU_SENSOR_DIAG_TIMEOUT_MS)
+  {
+    closeMenu(now);
+    return;
+  }
+
+  if (lastDiagDrawMs == 0 || stateChanged || (now - lastDiagDrawMs >= 200UL))
+  {
+    lastDiagDrawMs = now;
+    lastStateDrawn = (uint8_t)currentState;
+
+    // Header state tag
+    const char *stTag = getStateTag();
+    tv.fillRect(190, 16, 52, 12, COLOR_BLACK);
+    int16_t rx = 240 - (int16_t)(strlen(stTag) * 6);
+    tv.setCursor(rx, 18);
+    tv.setTextColor((currentState == STATE_CRANKING) ? COLOR_YELLOW
+                    : ((currentState == STATE_RUNNING) ? COLOR_GREEN : COLOR_CYAN),
+                    COLOR_BLACK);
+    tv.print(stTag);
+
+    portENTER_CRITICAL(&dataMux);
+    float vFilt = voltage_filtered;
+    float iFilt = current_A_filtered;
+    int16_t vRawSnap = ads_v_raw;
+    int16_t iRawSnap = ads_i_raw;
+    int16_t fuelRawSnap = ads_fuel;
+    ChargeLiveDiag live = liveChargeDiag;
+    uint16_t rpmSnap = rpm;
+    uint16_t spdSnap = spd_t;
+    uint8_t thSnap = th_switch_state;
+    uint8_t dfcoSnap = dfco_cut_state;
+    uint8_t ecoCutSnap = eco_cut_state;
+    int16_t tempSnap = temp_out;
+    uint16_t tempAdcSnap = front_temp_adc;
+    uint8_t oilSnap = oil_level_t;
+    uint8_t acSnap = ac_switch_state;
+    uint8_t fanDutySnap = front_fan_duty;
+    float vacSnap = vacuum_psi;
+    float baroSnap = baro_psi;
+    uint16_t mapAdcSnap = front_map_adc;
+    bool mapFaultSnap = map_sensor_fault;
+    float netPulseSnap = live_net_pulse_us;
+    float injDutySnap = live_inj_duty_cycle;
+    float injPerPsiSnap = live_inj_us_per_psi;
+    unsigned long lastPktSnap = lastPacketTime;
+    unsigned long lastFastSnap = lastFastPacketTime;
+    unsigned long lastVacSnap = lastVacPacketTime;
+    unsigned long lastEnvSnap = lastEnvPacketTime;
+    unsigned long lastInjSnap = lastInjPacketTime;
+    uint32_t canDropSnap = can_rx_dropped_frames;
+    uint32_t canDupSnap = can_rx_duplicate_frames;
+    uint16_t frontRstSnap = front_mcu_reset_count;
+    portEXIT_CRITICAL(&dataMux);
+
+    bool btnHeldNow = (digitalRead(PIN_BTN_START) == LOW);
+    bool brakePinLow = (digitalRead(PIN_INPUT_BRAKE) == LOW);
+    bool unlockActive = (digitalRead(PIN_WAKE_UNLOCK) == LOW);
+    bool coolOk = coolant_level;
+    uint8_t fuelPctSnap = percent;
+    bool fuelValidSnap = fuel_level_valid;
+    bool accOn = false;
+    bool ignOn = false;
+    bool startOn = false;
+    getRelayCommandStates(accOn, ignOn, startOn);
+
+    bool canActive = isCanActiveState(currentState);
+    bool canAnyFresh = canActive && isCanPacketFresh(now, lastPktSnap, FRONT_MCU_TIMEOUT_MS);
+    bool fastFresh = canActive && isCanPacketFresh(now, lastFastSnap, FRONT_MCU_CAN_TIMEOUT_MS);
+    bool vacFresh = canActive && isCanPacketFresh(now, lastVacSnap, FRONT_MCU_CAN_TIMEOUT_MS);
+    bool envFresh = canActive && isCanPacketFresh(now, lastEnvSnap, FRONT_MCU_TIMEOUT_MS);
+    bool injFresh = canActive && isCanPacketFresh(now, lastInjSnap, FRONT_MCU_CAN_TIMEOUT_MS);
+
+    char buf[40];
+
+    // Cabin / Dashboard MCU sensors (y = 34..70)
+    bool adcErr = (live.adc_v_err != ADC_ERR_NONE || live.adc_c_err != ADC_ERR_NONE);
+    snprintf(buf, sizeof(buf), "V:%5.2fV(%5d) I:%+5.1fA(%5d)",
+             vFilt, (int)vRawSnap, iFilt, (int)iRawSnap);
+    drawStartDiagTextLine(34, buf, adcErr ? COLOR_RED : COLOR_WHITE);
+
+    if (fuelValidSnap)
+    {
+      snprintf(buf, sizeof(buf), "FUEL:%3u%%(%5d)  COOL LVL:%s",
+               (unsigned)fuelPctSnap, (int)fuelRawSnap, coolOk ? "OK" : "LOW");
+    }
+    else
+    {
+      snprintf(buf, sizeof(buf), "FUEL:---%%(%5d)  COOL LVL:%s",
+               (int)fuelRawSnap, coolOk ? "OK" : "LOW");
+    }
+    uint8_t fuelCoolColor = !coolOk ? COLOR_RED : (!fuelValidSnap ? COLOR_YELLOW : COLOR_WHITE);
+    drawStartDiagTextLine(46, buf, fuelCoolColor);
+
+    const char *brkStr = !ignOn ? "---" : (brakePinLow ? "ON" : "OFF");
+    snprintf(buf, sizeof(buf), "BRK:%-3s  BTN:%-3s  UNLK:%-3s  ADC:%s/%s",
+             brkStr,
+             btnHeldNow ? "HLD" : "OFF",
+             unlockActive ? "ACT" : "OFF",
+             adcErrShortStr(live.adc_v_err),
+             adcErrShortStr(live.adc_c_err));
+    drawStartDiagTextLine(58, buf, (adcErr || brakePinLow || unlockActive) ? COLOR_YELLOW : COLOR_WHITE);
+
+    uint16_t fldPct = (uint16_t)((live.field_pwm * 100UL + 511UL) / 1023UL);
+    snprintf(buf, sizeof(buf), "RLY:A%u I%u S%u  FLD:%4u(%3u%%) FR:%s",
+             accOn ? 1U : 0U, ignOn ? 1U : 0U, startOn ? 1U : 0U,
+             (unsigned)live.field_pwm, (unsigned)fldPct,
+             live.relay_open ? "TRIP" : "OK");
+    drawStartDiagTextLine(70, buf, live.relay_open ? COLOR_RED : (startOn ? COLOR_YELLOW : COLOR_GRAY));
+
+    // Front MCU CAN status & sensors (y = 87..159)
+    if (!canActive)
+    {
+      snprintf(buf, sizeof(buf), "FRONT:OFF(%s)  D:%lu R:%lu RST:%u",
+               getStateTag(), (unsigned long)canDropSnap, (unsigned long)canDupSnap,
+               (unsigned)frontRstSnap);
+      drawStartDiagTextLine(87, buf, COLOR_GRAY);
+    }
+    else if (canAnyFresh)
+    {
+      snprintf(buf, sizeof(buf), "FRONT:LIVE  D:%lu R:%lu RST:%u",
+               (unsigned long)canDropSnap, (unsigned long)canDupSnap,
+               (unsigned)frontRstSnap);
+      drawStartDiagTextLine(87, buf, (frontRstSnap > 0) ? COLOR_YELLOW : COLOR_GREEN);
+    }
+    else
+    {
+      snprintf(buf, sizeof(buf), "FRONT:TIMEOUT D:%lu R:%lu RST:%u",
+               (unsigned long)canDropSnap, (unsigned long)canDupSnap,
+               (unsigned)frontRstSnap);
+      drawStartDiagTextLine(87, buf, COLOR_RED);
+    }
+
+    if (fastFresh)
+    {
+      snprintf(buf, sizeof(buf), "RPM:%4u  SPD:%3ukmh  TH:%s",
+               (unsigned)rpmSnap, (unsigned)spdSnap, thSnap ? "IDLE" : "OPEN");
+      drawStartDiagTextLine(99, buf, COLOR_WHITE);
+    }
+    else
+    {
+      drawStartDiagTextLine(99, "RPM:----  SPD:---kmh  TH:----", COLOR_GRAY);
+    }
+
+    if (envFresh)
+    {
+      uint16_t fanPct = (uint16_t)((fanDutySnap * 100UL + 127UL) / 255UL);
+      snprintf(buf, sizeof(buf), "TMP:%3dC(%4u)  FAN:%3u%%(%3u)",
+               (int)tempSnap, (unsigned)tempAdcSnap, (unsigned)fanPct, (unsigned)fanDutySnap);
+      bool tempAlert = (tempSnap >= OVERHEAT_TEMP_C || tempAdcSnap >= 990U);
+      drawStartDiagTextLine(111, buf, tempAlert ? COLOR_RED : COLOR_WHITE);
+    }
+    else
+    {
+      drawStartDiagTextLine(111, "TMP:---C(----)  FAN:---%(---)", COLOR_GRAY);
+    }
+
+    bool baroOk = isBaroValid(baroSnap);
+    if (vacFresh && mapFaultSnap)
+    {
+      snprintf(buf, sizeof(buf), "MAP:FAULT  ADC:%4u  BARO:--.-", (unsigned)mapAdcSnap);
+      drawStartDiagTextLine(123, buf, COLOR_RED);
+    }
+    else if (vacFresh)
+    {
+      if (baroOk)
+      {
+        snprintf(buf, sizeof(buf), "VAC:%4.1f  BARO:%4.1f  MAP:%4u",
+                 vacSnap, baroSnap, (unsigned)mapAdcSnap);
+      }
+      else
+      {
+        snprintf(buf, sizeof(buf), "VAC:%4.1f  BARO:--.-  MAP:%4u",
+                 vacSnap, (unsigned)mapAdcSnap);
+      }
+      drawStartDiagTextLine(123, buf, COLOR_WHITE);
+    }
+    else
+    {
+      if (baroOk)
+      {
+        snprintf(buf, sizeof(buf), "VAC:--.-  BARO:%4.1f  MAP:----", baroSnap);
+      }
+      else
+      {
+        snprintf(buf, sizeof(buf), "VAC:--.-  BARO:--.-  MAP:----");
+      }
+      drawStartDiagTextLine(123, buf, COLOR_GRAY);
+    }
+
+    if (injFresh)
+    {
+      float pulseMs = netPulseSnap * 0.001f;
+      if (pulseMs < 0.0f)
+        pulseMs = 0.0f;
+      if (pulseMs > 99.99f)
+        pulseMs = 99.99f;
+      const char *cutStr = dfcoSnap ? "DFCO" : (ecoCutSnap ? "ECO" : "OFF");
+      snprintf(buf, sizeof(buf), "INJ:%4.2fms DTY:%4.1f%% CUT:%-4s",
+               pulseMs, injDutySnap, cutStr);
+      drawStartDiagTextLine(135, buf, (dfcoSnap || ecoCutSnap) ? COLOR_CYAN : COLOR_WHITE);
+    }
+    else
+    {
+      drawStartDiagTextLine(135, "INJ:-.--ms DTY:--.-% CUT:----", COLOR_GRAY);
+    }
+
+    if (envFresh)
+    {
+      if (injFresh)
+      {
+        snprintf(buf, sizeof(buf), "OIL:%-3s  A/C:%-3s  INJ/P:%4.0f",
+                 oilSnap ? "LOW" : "OK", acSnap ? "ON" : "OFF", injPerPsiSnap);
+      }
+      else
+      {
+        snprintf(buf, sizeof(buf), "OIL:%-3s  A/C:%-3s  INJ/P:----",
+                 oilSnap ? "LOW" : "OK", acSnap ? "ON" : "OFF");
+      }
+      drawStartDiagTextLine(147, buf, oilSnap ? COLOR_RED : COLOR_WHITE);
+    }
+    else
+    {
+      drawStartDiagTextLine(147, "OIL:---  A/C:---  INJ/P:----", COLOR_GRAY);
+    }
+
+    const char *keyStr = setting_valet_mode ? "VALET"
+                         : (phoneAuthBypassed ? "BYP"
+                            : (phoneAuthorized ? "PHONE" : "NONE"));
+    if (vacFresh && !mapFaultSnap && baroOk)
+    {
+      float mapAbs = baroSnap - vacSnap;
+      if (mapAbs < 0.0f)
+        mapAbs = 0.0f;
+      int loadPct = (int)lroundf((mapAbs / baroSnap) * 100.0f);
+      if (loadPct < 0)
+        loadPct = 0;
+      if (loadPct > 100)
+        loadPct = 100;
+      snprintf(buf, sizeof(buf), "MAP:%4.1fpsi LD:%3d%% KEY:%-5s",
+               mapAbs, loadPct, keyStr);
+      drawStartDiagTextLine(159, buf, COLOR_WHITE);
+    }
+    else
+    {
+      snprintf(buf, sizeof(buf), "MAP:--.-psi LD:---%% KEY:%-5s", keyStr);
+      drawStartDiagTextLine(159, buf, COLOR_GRAY);
+    }
+
+    // Footer instruction
+    tv.fillRect(14, 182, 200, 12, COLOR_BLACK);
+    tv.setCursor(14, 184);
+    if (currentState == STATE_CRANKING)
+    {
+      tv.setTextColor(COLOR_YELLOW, COLOR_BLACK);
+      tv.print("CRANKING ENGINE...");
+    }
+    else if (currentState == STATE_RUNNING)
+    {
+      tv.setTextColor(COLOR_GREEN, COLOR_BLACK);
+      tv.print("TAP/HOLD:EXIT  DRV:AUTO");
+    }
+    else
+    {
+      tv.setTextColor(COLOR_GRAY, COLOR_BLACK);
+      tv.print("TAP:IGN/ST  HOLD:EXIT");
+    }
+  }
+
+  unsigned long remainingMs = (elapsed < MENU_SENSOR_DIAG_TIMEOUT_MS)
+                                  ? (MENU_SENSOR_DIAG_TIMEOUT_MS - elapsed)
+                                  : 0;
+  int8_t remSec = (int8_t)((remainingMs + 999UL) / 1000UL);
+  if (remSec < 1)
+    remSec = 1;
+  if (remSec != lastCountdownSec)
+  {
+    lastCountdownSec = remSec;
+    char cdBuf[10];
+    snprintf(cdBuf, sizeof(cdBuf), "%2ds", (int)remSec);
+    tv.fillRect(216, 184, 28, 8, COLOR_BLACK);
+    tv.setCursor(218, 184);
+    tv.setTextColor(COLOR_CYAN, COLOR_BLACK);
+    tv.print(cdBuf);
+  }
+}
+
 void updateAndRenderMenu(unsigned long now)
 {
   if (menuMode == MENU_CLOSED)
@@ -1975,6 +2376,7 @@ void updateAndRenderMenu(unsigned long now)
   if (spd > 0 ||
       currentState == STATE_AUTO_STOP ||
       (menuMode != MENU_START_DIAG && menuMode != MENU_CHARGE_DIAG &&
+       menuMode != MENU_SENSOR_DIAG &&
        (currentState == STATE_RUNNING || currentState == STATE_CRANKING)))
   {
     closeMenu(now);
@@ -1987,6 +2389,7 @@ void updateAndRenderMenu(unsigned long now)
   switch (menuMode)
   {
   case MENU_LIST:
+  case MENU_DIAG_LIST:
     renderMenuList(now);
     break;
   case MENU_CONFIRM:
@@ -2003,6 +2406,9 @@ void updateAndRenderMenu(unsigned long now)
     break;
   case MENU_CHARGE_DIAG:
     renderChargeDiagScreen(now);
+    break;
+  case MENU_SENSOR_DIAG:
+    renderSensorDiagScreen(now);
     break;
   default:
     closeMenu(now);
