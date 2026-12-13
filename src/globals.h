@@ -62,6 +62,7 @@ extern RTC_DATA_ATTR volatile float last_active_dfco_map_psi;
 extern RTC_DATA_ATTR volatile float cl_inj_us_per_psi; // Learned closed-loop (lambda=1.0) net inj us per PSI MAP
 extern volatile float live_inj_us_per_psi;             // Live filtered net inj us per PSI MAP
 extern RTC_DATA_ATTR volatile bool cl_baseline_learned;
+extern RTC_DATA_ATTR volatile float cl_ve_trim[CL_VE_NUM_BINS]; // Learned per-RPM VE trim multipliers
 
 extern int16_t spd;
 extern volatile uint16_t spd_t;

@@ -87,7 +87,8 @@ static bool adsReadRegister(uint8_t reg, uint16_t &out_val) {
 }
 
 static bool readADC_Timeout(uint8_t channel, uint16_t dataRate, int16_t &out_raw,
-                            uint32_t timeout_ms = 25, uint8_t *out_err = nullptr) {
+                            uint32_t timeout_ms = 25, uint8_t *out_err = nullptr,
+                            bool busyWait = false) {
   if (out_err) *out_err = ADC_ERR_NONE;
   if (channel > 3) {
     if (out_err) *out_err = ADC_ERR_I2C_WR;
@@ -117,7 +118,11 @@ static bool readADC_Timeout(uint8_t channel, uint16_t dataRate, int16_t &out_raw
   // integration and guarantees OS bit has cleared (1 -> 0) and completed the new MUX channel.
   uint32_t start = millis();
   if (dataRate == RATE_ADS1115_860SPS) {
-    delayMicroseconds(1300); // > 1.16ms conversion + 25us wake-up
+    if (busyWait) {
+      delayMicroseconds(1300); // > 1.16ms conversion + 25us wake-up (high-rate crank capture)
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(2)); // Yield Core 0 cleanly while 1.16ms 860 SPS conversion completes
+    }
   } else {
     vTaskDelay(pdMS_TO_TICKS(5)); // > 4.0ms conversion at 250 SPS
   }
@@ -269,19 +274,18 @@ void regulatorTask(void *pvParameters) {
       vTaskDelete(NULL); // Delete self safely
     }
 
-    // --- 1. ADC Voltage and Current Measurement ---
+    // --- 1. ADC Voltage and Current Measurement (Continuous 860 SPS) ---
     portENTER_CRITICAL(&dataMux);
     bool fast_adc = (currentState == STATE_CRANKING || starterRelayActive);
     portEXIT_CRITICAL(&dataMux);
-    uint16_t adc_rate = fast_adc ? RATE_ADS1115_860SPS : RATE_ADS1115_250SPS;
 
     int16_t voltage_raw = 0;
     int16_t current_raw_t = 0;
     uint8_t v_err = ADC_ERR_NONE;
     uint8_t c_err = ADC_ERR_NONE;
-    bool v_ok = readADC_Timeout(0, adc_rate, voltage_raw, 25, &v_err);
+    bool v_ok = readADC_Timeout(0, RATE_ADS1115_860SPS, voltage_raw, 25, &v_err, fast_adc);
     bool c_ok = regulatorTaskRunning
-                    ? readADC_Timeout(1, adc_rate, current_raw_t, 25, &c_err)
+                    ? readADC_Timeout(1, RATE_ADS1115_860SPS, current_raw_t, 25, &c_err, fast_adc)
                     : false;
 
     esp_task_wdt_reset(); // Reset WDT after potentially blocking I2C reads
@@ -607,7 +611,7 @@ void regulatorTask(void *pvParameters) {
     uint32_t current_micros = micros();
     float dt = (current_micros - last_regulator_time) / 1000000.0f;
     if (last_regulator_time == 0 || dt > 0.1f || dt <= 0.0f) {
-      dt = crank_fast_mode ? 0.005f : 0.017f; // Default nominal loop time
+      dt = crank_fast_mode ? 0.005f : 0.007f; // Default nominal loop time
     }
     last_regulator_time = current_micros;
 
@@ -623,7 +627,10 @@ void regulatorTask(void *pvParameters) {
         v_win[v_win_idx] = raw_v;
         v_win_idx = (v_win_idx + 1U) % 3U;
         v_fast_med = median3(v_win[0], v_win[1], v_win[2]);
-        float alpha_chg = dt / (REGULATOR_V_CHG_TAU_S + dt);
+        float tau_chg = (v_fast_med > REGULATOR_V_TARGET || v_chg_slow > REGULATOR_V_TARGET)
+                            ? REGULATOR_V_CHG_OV_TAU_S
+                            : REGULATOR_V_CHG_TAU_S;
+        float alpha_chg = dt / (tau_chg + dt);
         v_chg_slow += alpha_chg * (v_fast_med - v_chg_slow);
       }
 
@@ -710,7 +717,8 @@ void regulatorTask(void *pvParameters) {
     if (raw_sample_valid) {
       if (prev_v_med_init && dt >= 0.001f) {
         float dv_dt_raw = constrain((v_fast_med - prev_v_med) / dt, -50.0f, 50.0f);
-        dv_dt_filt = 0.5f * dv_dt_raw + 0.5f * dv_dt_filt;
+        float alpha_dv = dt / (REGULATOR_DV_DT_TAU_S + dt);
+        dv_dt_filt += alpha_dv * (dv_dt_raw - dv_dt_filt);
       }
       prev_v_med = v_fast_med;
       prev_v_med_init = true;
@@ -730,8 +738,9 @@ void regulatorTask(void *pvParameters) {
     // Layer 1: Fast Inner Current Loop (tracks I_cmd from Layer 2)
     float err_i = i_cmd - i_ctrl;
     if (raw_sample_valid && !hard_reset && !field_cutoff_active && soft_recovering &&
-        err_i <= 0.0f && integral_i > active_pwm) {
-      // Cap stale pre-cutoff integral_i immediately if current reaches command at lower PWM
+        (err_i <= 0.0f || v_fast_med >= REGULATOR_OV_GUARD_THRESHOLD_V) &&
+        integral_i > active_pwm) {
+      // Cap stale pre-cutoff integral_i immediately on target reach or OV guard entry
       integral_i = active_pwm;
       soft_recovering = false;
     }
@@ -748,21 +757,25 @@ void regulatorTask(void *pvParameters) {
     float eff_Ki_i = Ki_i + (REGULATOR_OC_KI_BOOST_MAX * oc_scale);
     float target_pwm_i = p_term_i + integral_i;
 
-    // Layer 3: Fast OV Safety Guard on median-filtered voltage (> 14.00V)
+    // Layer 3: Fast OV Safety Guard on median-filtered voltage (> 13.72V, dV/dt armed > 13.66V)
     float ov_excess = v_fast_med - REGULATOR_OV_GUARD_THRESHOLD_V;
     if (ov_excess < 0.0f) {
       ov_excess = 0.0f;
     }
     bool ov_guard_active = (ov_excess > 0.0f);
     float ov_scale = constrain(ov_excess / REGULATOR_OV_GUARD_SPAN_V, 0.0f, 1.0f);
+    bool ov_dv_armed = (v_fast_med >= REGULATOR_OV_DV_ARM_V);
+    bool ov_dv_active = (ov_dv_armed && dv_dt_filt > REGULATOR_OV_DV_DEADBAND_V_S);
     float ov_dv_lead = 0.0f;
     float ov_dv_ramp_scale = 0.0f;
-    if (ov_guard_active && dv_dt_filt > REGULATOR_OV_DV_DEADBAND_V_S) {
+    if (ov_dv_active) {
       float dv_over = dv_dt_filt - REGULATOR_OV_DV_DEADBAND_V_S;
       ov_dv_lead = REGULATOR_OV_KD_BOOST * dv_over;
       ov_dv_ramp_scale = constrain(dv_over / REGULATOR_OV_DV_SPAN_V_S, 0.0f, 1.0f);
     }
-    float ov_pwm_trim = (REGULATOR_OV_GUARD_KP_MAX * ov_scale) * ov_excess + ov_dv_lead;
+    bool ov_trim_active = (ov_guard_active || ov_dv_active);
+    float ov_eff_kp = REGULATOR_OV_GUARD_KP_BASE + (REGULATOR_OV_GUARD_KP_BOOST * ov_scale);
+    float ov_pwm_trim = (ov_eff_kp * ov_excess) + ov_dv_lead;
     float commanded_pwm = target_pwm_i - ov_pwm_trim;
     float clamped_pwm = constrain(commanded_pwm, 0.0f, 1023.0f);
 
@@ -776,6 +789,7 @@ void regulatorTask(void *pvParameters) {
 
     float uv_ramp_scale = 0.0f;
     if (active_pwm >= REGULATOR_UV_RAMP_MIN_PWM && !soft_recovering &&
+        dv_dt_filt <= REGULATOR_OV_DV_DEADBAND_V_S &&
         v_fast_med < REGULATOR_UV_RAMP_THRESHOLD_V &&
         i_ctrl < REGULATOR_UV_RAMP_DISCHARGE_A) {
       float uv_v_scale = constrain((REGULATOR_UV_RAMP_THRESHOLD_V - v_fast_med) / REGULATOR_UV_RAMP_SPAN_V, 0.0f, 1.0f);
@@ -786,6 +800,8 @@ void regulatorTask(void *pvParameters) {
                             (REGULATOR_UV_RAMP_UP_MAX_PER_SEC - REGULATOR_RAMP_UP_PER_SEC) * uv_ramp_scale;
     float max_step_up = ramp_up_per_sec * dt;
     float max_step_down = ramp_down_per_sec * dt;
+
+    bool ov_pwm_cut_active = (v_fast_med >= REGULATOR_V_PWM_CUT || new_v >= REGULATOR_V_EMERGENCY);
 
     if (hard_reset) {
       active_pwm = 0.0f;
@@ -799,16 +815,19 @@ void regulatorTask(void *pvParameters) {
       // but freeze integrators at their pre-cutoff operating point so charging recovers without a 10s ramp delay
       active_pwm = 0.0f;
       soft_recovering = true;
-      if (v_fast_med >= REGULATOR_V_EMERGENCY && isfinite(dt) && integral_i > 0.0f) {
+      if (ov_pwm_cut_active && isfinite(dt) && integral_i > 0.0f) {
         integral_i = constrain(integral_i - (REGULATOR_OV_EMERG_UNWIND_PER_S * dt), 0.0f, 1023.0f);
       }
-    } else if (v_fast_med >= REGULATOR_V_EMERGENCY) {
-      // Cut field excitation immediately on emergency overvoltage and moderately unwind integral_i
-      // so recovery below 14.20V resumes smoothly without wiping out excitation completely
+    } else if (ov_pwm_cut_active) {
+      // Cut field excitation immediately at >= 13.95V median (or >= 14.15V fast sample) and unwind integrators
+      // rapidly; arm soft_recovering so post-cut recovery ramps smoothly and caps stale integral_i
       active_pwm = 0.0f;
-      soft_recovering = false;
+      soft_recovering = true;
       if (isfinite(dt) && integral_i > 0.0f) {
         integral_i = constrain(integral_i - (REGULATOR_OV_EMERG_UNWIND_PER_S * dt), 0.0f, 1023.0f);
+      }
+      if (cv_i_integral > 0.0f) {
+        cv_i_integral = 0.0f;
       }
       if (isfinite(err_v) && isfinite(dt) && err_v < 0.0f) {
         cv_i_integral = constrain(cv_i_integral + (REGULATOR_CV_KI_A_PER_VS * err_v * dt),
@@ -827,12 +846,14 @@ void regulatorTask(void *pvParameters) {
         active_pwm = clamped_pwm;
       }
 
-      // Inner Current Loop Anti-Windup & Anti-Wipeout:
-      // Never reset integral_i = active_pwm during an OV guard trim so recovery is smooth.
-      bool inner_sat_up = (clamped_pwm >= 1023.0f || slew_limiting_up || ov_guard_active) && (err_i > 0.0f);
+      // Inner Current Loop Anti-Windup & Active OV Unwind:
+      bool inner_sat_up = (clamped_pwm >= 1023.0f || slew_limiting_up || ov_trim_active) && (err_i > 0.0f);
       bool inner_sat_down = (integral_i <= 0.0f) && (err_i < 0.0f);
       if (isfinite(err_i) && isfinite(dt) && !inner_sat_up && !inner_sat_down) {
         integral_i += (eff_Ki_i * err_i * dt);
+      }
+      if (ov_guard_active && isfinite(dt) && integral_i > 0.0f) {
+        integral_i -= (REGULATOR_OV_GUARD_KI_UNWIND * ov_excess * dt);
       }
       integral_i = constrain(integral_i, 0.0f, 1023.0f);
       if (!slew_limiting_up && active_pwm >= integral_i) {
@@ -841,7 +862,7 @@ void regulatorTask(void *pvParameters) {
 
       // Outer Slow Voltage Loop Anti-Windup & Tracking Back-Calculation:
       bool outer_sat_up = (i_cmd_raw >= mode_i_max || clamped_pwm >= 1023.0f ||
-                           slew_limiting_up || ov_guard_active || ac_zero_charge_active) &&
+                           slew_limiting_up || ov_trim_active || ac_zero_charge_active) &&
                           (err_v > 0.0f);
       bool outer_sat_down = (i_cmd_raw <= REGULATOR_CV_I_CMD_MIN ||
                              (integral_i <= 0.0f && active_pwm <= 0.0f)) &&
@@ -1006,13 +1027,14 @@ void regulatorTask(void *pvParameters) {
     }
     prev_diag_cause = next_diag_cause;
 
-    // --- 10. Sample Auxiliary Fuel ADC (every 100ms, immediately on first pass; skipped during fast crank capture or ADC errors) ---
+    // --- 10. Sample Auxiliary Fuel ADC (every 100ms, immediately on first pass; skipped during crank/OV arrest/ADC errors) ---
     static bool fuel_first_read_pending = true;
     int16_t new_fuel_val = -1;
-    if (regulatorTaskRunning && !crank_fast_mode && v_ok && c_ok &&
+    if (regulatorTaskRunning && !crank_fast_mode && !ov_guard_active && !ov_pwm_cut_active &&
+        v_ok && c_ok &&
         (fuel_first_read_pending || current_micros - last_fuel_time >= FUEL_ADC_INTERVAL_US)) {
       int16_t read_f = 0;
-      if (readADC_Timeout(2, RATE_ADS1115_250SPS, read_f, 25) && read_f >= 0) {
+      if (readADC_Timeout(2, RATE_ADS1115_860SPS, read_f, 25, nullptr, false) && read_f >= 0) {
         new_fuel_val = read_f;
       }
       fuel_first_read_pending = false;
@@ -1028,11 +1050,11 @@ void regulatorTask(void *pvParameters) {
       next_live.mode = CHG_MODE_OFF_ENG_STOP;
     } else if (delay_active) {
       next_live.mode = CHG_MODE_SOFT_DELAY;
-    } else if (v_fast_med >= REGULATOR_V_EMERGENCY) {
+    } else if (ov_pwm_cut_active) {
       next_live.mode = CHG_MODE_OV_CUT;
     } else if (field_cutoff_active) {
       next_live.mode = CHG_MODE_ACCEL_CUT;
-    } else if (ov_guard_active) {
+    } else if (ov_trim_active) {
       next_live.mode = CHG_MODE_OV_GUARD;
     } else if (ac_zero_charge_active) {
       next_live.mode = CHG_MODE_AC_ZERO_CHG;
@@ -1082,7 +1104,7 @@ void regulatorTask(void *pvParameters) {
     }
     portEXIT_CRITICAL(&dataMux);
 
-    vTaskDelay(pdMS_TO_TICKS(crank_fast_mode ? 1 : 5)); // Yield CPU to Core 0 scheduler (~17ms loop @ 250SPS)
+    vTaskDelay(pdMS_TO_TICKS(crank_fast_mode ? 1 : 2)); // Yield CPU to Core 0 scheduler (~7ms loop @ 860SPS)
     last_regulator_heartbeat = millis(); // Signal Core 1 that regulator is alive
     esp_task_wdt_reset();
   }

@@ -1618,11 +1618,13 @@ static void fillChargeFaultDetails(uint8_t cause, bool isActive,
   switch (cause)
   {
   case CHARGE_DIAG_TRIP_OV:
-    snprintf(banner, bSz, isActive ? "TRIP: OVERVOLTAGE (>=14.2V)" : "LAST: OVERVOLT TRIP");
-    if (isActive)
+    if (isActive) {
+      snprintf(banner, bSz, "TRIP: OVERVOLT (>=%.2fV)", REGULATOR_V_EMERGENCY);
       snprintf(reason1, r1Sz, "V:%4.1fV I:%+4.0fA PWM:%u RLY OPEN", v, c, (unsigned)pwm);
-    else
+    } else {
+      snprintf(banner, bSz, "LAST: OVERVOLT TRIP");
       snprintf(reason1, r1Sz, "CAPTURED %4.1fV %+4.0fA P%u @%u", v, c, (unsigned)pwm, (unsigned)rpmVal);
+    }
     snprintf(reason2, r2Sz, "CHK FIELD MOSFET / SENSE WIRE");
     break;
 

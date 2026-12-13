@@ -275,6 +275,7 @@ static bool prev_05_map_valid = false;
 static float map_rate_psi_per_s = 0.0f;
 static uint16_t cl_init_learn_samples = 0;
 static uint16_t cl_session_learn_samples = 0;
+static unsigned long cl_learn_steady_since_ms = 0;
 
 static CanSeqStatus evaluateCanSeq(CanSeqTracker &tracker, uint8_t rx_seq, unsigned long rxNow,
                                    uint32_t timeoutMs, uint8_t &out_delta, uint32_t &out_dropped)
@@ -455,6 +456,26 @@ static float getRelativeVE(uint16_t engine_rpm)
     }
   }
   return 1.00f;
+}
+
+static constexpr uint16_t CL_VE_BIN_RPMS[CL_VE_NUM_BINS] = {1500, 2250, 3000, 3800};
+
+static float getLearnedVeTrim(uint16_t engine_rpm, const float trims[CL_VE_NUM_BINS])
+{
+  if (engine_rpm <= CL_VE_BIN_RPMS[0])
+    return trims[0];
+  if (engine_rpm >= CL_VE_BIN_RPMS[CL_VE_NUM_BINS - 1])
+    return trims[CL_VE_NUM_BINS - 1];
+  for (int i = 0; i < CL_VE_NUM_BINS - 1; i++)
+  {
+    if (engine_rpm >= CL_VE_BIN_RPMS[i] && engine_rpm <= CL_VE_BIN_RPMS[i + 1])
+    {
+      float t = (float)(engine_rpm - CL_VE_BIN_RPMS[i]) /
+                (float)(CL_VE_BIN_RPMS[i + 1] - CL_VE_BIN_RPMS[i]);
+      return (1.0f - t) * trims[i] + t * trims[i + 1];
+    }
+  }
+  return 1.0f;
 }
 
 static void sumInjHistoryWindow(unsigned long rxNow, uint32_t maxAgeMs,
@@ -676,10 +697,16 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
       float next_live_us_per_psi = live_inj_us_per_psi;
       float next_cl_us_per_psi = cl_inj_us_per_psi;
       bool next_cl_learned = cl_baseline_learned;
+      float next_cl_ve[CL_VE_NUM_BINS];
+      for (int b = 0; b < CL_VE_NUM_BINS; b++)
+      {
+        next_cl_ve[b] = cl_ve_trim[b];
+      }
       bool update_live_net = false;
       bool update_live_duty = false;
       bool update_live_ratio = false;
       bool update_cl_ratio = false;
+      bool update_cl_ve = false;
 
       if (delta_time_us <= max_plausible_time)
       {
@@ -726,6 +753,7 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
               // Closed throttle / idle: reset live ratio to baseline so idle never pre-biases launches
               next_live_us_per_psi = next_cl_us_per_psi;
               update_live_ratio = true;
+              cl_learn_steady_since_ms = 0;
             }
             else if (cur_th_state == 0 && cur_inj_state == 0)
             {
@@ -738,64 +766,174 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
                 float eff_map_psi = sample_map_psi - (cur_baro * CL_RESIDUAL_PRESSURE_RATIO);
                 if (eff_map_psi >= 2.0f)
                 {
-                  float inst_us_per_psi = avg_net_pulse_us / (eff_map_psi * getRelativeVE(current_rpm));
+                  float eff_ve = getRelativeVE(current_rpm) * getLearnedVeTrim(current_rpm, next_cl_ve);
+                  float inst_us_per_psi = avg_net_pulse_us / (eff_map_psi * eff_ve);
 
-                  // Bidirectional transient guard: during rapid tip-in MAP EMA lags behind MAF + wall-wetting
-                  // enrichment, and during tip-out MAP drops faster than the last completed pulse.
-                  // Freeze upward ratio updates whenever |dMAP/dt| exceeds threshold.
-                  float filtered_target = inst_us_per_psi;
-                  if (fabsf(map_rate_psi_per_s) > ECO_TRANSIENT_MAP_RATE_PSI_S &&
-                      filtered_target > next_live_us_per_psi)
+                  // Transient guard: hold ratio steady during rapid tip-in MAP-EMA lag;
+                  // during rapid tip-out freeze upward spikes only. Normal steady/pulsating
+                  // high-load pulls update in both directions without a downward ratchet.
+                  if (map_rate_psi_per_s <= ECO_TRANSIENT_MAP_RATE_PSI_S)
                   {
-                    filtered_target = next_live_us_per_psi;
+                    float filtered_target = inst_us_per_psi;
+                    if (map_rate_psi_per_s < -ECO_TRANSIENT_MAP_RATE_PSI_S &&
+                        filtered_target > next_live_us_per_psi)
+                    {
+                      filtered_target = next_live_us_per_psi;
+                    }
+                    next_live_us_per_psi = 0.45f * filtered_target + 0.55f * next_live_us_per_psi;
+                    update_live_ratio = true;
                   }
-                  next_live_us_per_psi = 0.30f * filtered_target + 0.70f * next_live_us_per_psi;
-                  update_live_ratio = true;
 
-                  // Self-learn Closed-Loop (lambda = 1.0) baseline ratio during steady warm part-throttle cruise
+                  // Self-learn Closed-Loop (lambda = 1.0) baseline ratio & per-RPM VE trims
+                  // during steady warm part-throttle cruise (40-70% load, well below open-loop).
                   float load_ratio = sample_map_psi / cur_baro;
-                  if (currentState == STATE_RUNNING &&
+                  bool in_cl_learn_window =
+                      (currentState == STATE_RUNNING) &&
                       isCanPacketFresh(rxNow, lastEnvPacketTime, FRONT_MCU_TIMEOUT_MS) &&
-                      temp_out >= CL_LEARN_MIN_TEMP_C &&
-                      current_rpm >= CL_LEARN_MIN_RPM && current_rpm <= CL_LEARN_MAX_RPM &&
-                      load_ratio >= CL_LEARN_MIN_LOAD_RATIO &&
-                      load_ratio <= CL_LEARN_MAX_LOAD_RATIO &&
-                      fabsf(map_rate_psi_per_s) <= CL_LEARN_MAX_MAP_RATE_PSI_S &&
+                      (temp_out >= CL_LEARN_MIN_TEMP_C) &&
+                      (current_rpm >= CL_LEARN_MIN_RPM && current_rpm <= CL_LEARN_MAX_RPM) &&
+                      (load_ratio >= CL_LEARN_MIN_LOAD_RATIO &&
+                       load_ratio <= CL_LEARN_MAX_LOAD_RATIO) &&
+                      (fabsf(map_rate_psi_per_s) <= CL_LEARN_MAX_MAP_RATE_PSI_S) &&
                       (lastEngineStartTime == 0 ||
                        ((int32_t)(rxNow - lastEngineStartTime) >= (int32_t)CL_LEARN_POST_START_MS)) &&
-                      inst_us_per_psi >= CL_INJ_US_PER_PSI_MIN &&
-                      inst_us_per_psi <= CL_INJ_US_PER_PSI_MAX)
+                      (inst_us_per_psi >= CL_INJ_US_PER_PSI_MIN &&
+                       inst_us_per_psi <= CL_INJ_US_PER_PSI_MAX);
+
+                  if (!in_cl_learn_window)
                   {
-                    if (!next_cl_learned)
+                    cl_learn_steady_since_ms = 0;
+                  }
+                  else
+                  {
+                    if (cl_learn_steady_since_ms == 0)
                     {
-                      if (cl_init_learn_samples == 0)
+                      cl_learn_steady_since_ms = (rxNow != 0) ? rxNow : 1;
+                    }
+                    if ((uint32_t)(rxNow - cl_learn_steady_since_ms) >= CL_LEARN_STEADY_HOLD_MS)
+                    {
+                      if (!next_cl_learned)
                       {
-                        next_cl_us_per_psi = inst_us_per_psi;
+                        if (cl_init_learn_samples == 0)
+                        {
+                          next_cl_us_per_psi = inst_us_per_psi;
+                        }
+                        else
+                        {
+                          next_cl_us_per_psi = 0.10f * inst_us_per_psi + 0.90f * next_cl_us_per_psi;
+                        }
+                        cl_init_learn_samples++;
+                        if (cl_init_learn_samples >= CL_LEARN_MIN_SAMPLES)
+                        {
+                          next_cl_learned = true;
+                        }
                       }
                       else
                       {
-                        next_cl_us_per_psi = 0.10f * inst_us_per_psi + 0.90f * next_cl_us_per_psi;
+                        float low_bound = next_cl_us_per_psi * (1.0f - CL_LEARN_OUTLIER_CLAMP);
+                        float high_bound = next_cl_us_per_psi * (1.0f + CL_LEARN_OUTLIER_CLAMP);
+                        float clamped_sample = constrain(inst_us_per_psi, low_bound, high_bound);
+                        float alpha_base = (cl_session_learn_samples < CL_SESSION_FAST_SAMPLES)
+                                               ? 0.025f
+                                               : 0.004f;
+                        next_cl_us_per_psi = constrain(
+                            alpha_base * clamped_sample + (1.0f - alpha_base) * next_cl_us_per_psi,
+                            CL_INJ_US_PER_PSI_MIN, CL_INJ_US_PER_PSI_MAX);
+
+                        if (cl_session_learn_samples < CL_SESSION_FAST_SAMPLES)
+                        {
+                          cl_session_learn_samples++;
+                        }
+                        else
+                        {
+                          int idx0 = 0;
+                          int idx1 = 0;
+                          float w0 = 1.0f;
+                          float w1 = 0.0f;
+                          if (current_rpm <= CL_VE_BIN_RPMS[0])
+                          {
+                            idx0 = idx1 = 0;
+                          }
+                          else if (current_rpm >= CL_VE_BIN_RPMS[CL_VE_NUM_BINS - 1])
+                          {
+                            idx0 = idx1 = CL_VE_NUM_BINS - 1;
+                          }
+                          else
+                          {
+                            for (int b = 0; b < CL_VE_NUM_BINS - 1; b++)
+                            {
+                              if (current_rpm >= CL_VE_BIN_RPMS[b] &&
+                                  current_rpm <= CL_VE_BIN_RPMS[b + 1])
+                              {
+                                idx0 = b;
+                                idx1 = b + 1;
+                                w1 = (float)(current_rpm - CL_VE_BIN_RPMS[b]) /
+                                     (float)(CL_VE_BIN_RPMS[b + 1] - CL_VE_BIN_RPMS[b]);
+                                w0 = 1.0f - w1;
+                                break;
+                              }
+                            }
+                          }
+
+                          float err_delta = (clamped_sample / next_cl_us_per_psi) - 1.0f;
+                          constexpr float alpha_ve = 0.005f;
+                          next_cl_ve[idx0] = constrain(
+                              next_cl_ve[idx0] * (1.0f + alpha_ve * w0 * err_delta),
+                              CL_VE_TRIM_MIN, CL_VE_TRIM_MAX);
+                          if (idx1 != idx0)
+                          {
+                            next_cl_ve[idx1] = constrain(
+                                next_cl_ve[idx1] * (1.0f + alpha_ve * w1 * err_delta),
+                                CL_VE_TRIM_MIN, CL_VE_TRIM_MAX);
+                          }
+
+                          float trim_sum = 0.0f;
+                          for (int b = 0; b < CL_VE_NUM_BINS; b++)
+                          {
+                            trim_sum += next_cl_ve[b];
+                          }
+                          float mean_trim = trim_sum / (float)CL_VE_NUM_BINS;
+                          if (fabsf(mean_trim - 1.0f) > 0.002f)
+                          {
+                            float recentered_base = next_cl_us_per_psi * mean_trim;
+                            if (recentered_base >= CL_INJ_US_PER_PSI_MIN &&
+                                recentered_base <= CL_INJ_US_PER_PSI_MAX)
+                            {
+                              next_cl_us_per_psi = recentered_base;
+                              next_live_us_per_psi *= mean_trim;
+                              update_live_ratio = true;
+                              for (int b = 0; b < CL_VE_NUM_BINS; b++)
+                              {
+                                next_cl_ve[b] = constrain(next_cl_ve[b] / mean_trim,
+                                                          CL_VE_TRIM_MIN, CL_VE_TRIM_MAX);
+                              }
+                            }
+                          }
+                          update_cl_ve = true;
+                        }
                       }
-                      cl_init_learn_samples++;
-                      if (cl_init_learn_samples >= CL_LEARN_MIN_SAMPLES)
-                      {
-                        next_cl_learned = true;
-                      }
+                      update_cl_ratio = true;
                     }
-                    else
-                    {
-                      float alpha = (cl_session_learn_samples < CL_SESSION_FAST_SAMPLES) ? 0.08f : 0.02f;
-                      next_cl_us_per_psi = alpha * inst_us_per_psi + (1.0f - alpha) * next_cl_us_per_psi;
-                      if (cl_session_learn_samples < CL_SESSION_FAST_SAMPLES)
-                      {
-                        cl_session_learn_samples++;
-                      }
-                    }
-                    update_cl_ratio = true;
                   }
                 }
+                else
+                {
+                  cl_learn_steady_since_ms = 0;
+                }
+              }
+              else
+              {
+                cl_learn_steady_since_ms = 0;
               }
             }
+            else
+            {
+              cl_learn_steady_since_ms = 0;
+            }
+          }
+          else
+          {
+            cl_learn_steady_since_ms = 0;
           }
           // Engine cycle period for 1 injector (4-stroke: 1 injection per 2 revs = 120,000,000 / RPM us)
           float cycle_period_us = 120000000.0f / (float)current_rpm;
@@ -814,6 +952,7 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
           update_live_duty = true;
           next_live_us_per_psi = next_cl_us_per_psi;
           update_live_ratio = true;
+          cl_learn_steady_since_ms = 0;
         }
         // else: no completed pulse inside this 50 ms frame (normal below ~1200 RPM, or the
         // Front MCU deferred a mid-pulse snapshot) -> hold the last value instead of feeding 0%.
@@ -852,6 +991,13 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
       {
         cl_inj_us_per_psi = next_cl_us_per_psi;
         cl_baseline_learned = next_cl_learned;
+      }
+      if (update_cl_ve)
+      {
+        for (int b = 0; b < CL_VE_NUM_BINS; b++)
+        {
+          cl_ve_trim[b] = next_cl_ve[b];
+        }
       }
       if (mark_inj_fresh)
       {
@@ -897,7 +1043,8 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
     float parsed_baro = (float)raw_baro_x100 / 100.0f;
     bool baro_in_range = (!rx_map_fault && parsed_baro >= 8.0f && parsed_baro <= 16.5f);
 
-    float eff_baro = baro_in_range ? parsed_baro : baro_psi;
+    float eff_baro = baro_in_range ? parsed_baro
+                                   : (isBaroValid(baro_psi) ? baro_psi : DEFAULT_BARO_PSI);
     uint16_t cur_rpm = rpm;
     if (!rx_map_fault && cur_rpm > 0 && eff_baro >= 8.0f && eff_baro <= 16.5f)
     {
@@ -908,7 +1055,7 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
         if (dt_ms <= CAN_05_MAX_RATE_DT_MS)
         {
           float inst_rate = (cur_map - prev_05_map_psi) / ((float)dt_ms * 0.001f);
-          float alpha = (seq_delta == 1) ? 0.35f : (1.0f - powf(0.65f, (float)seq_delta));
+          float alpha = (seq_delta == 1) ? 0.25f : (1.0f - powf(0.75f, (float)seq_delta));
           map_rate_psi_per_s = alpha * inst_rate + (1.0f - alpha) * map_rate_psi_per_s;
         }
         else
@@ -926,6 +1073,11 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
       map_rate_psi_per_s = 0.0f;
     }
 
+    if (fabsf(map_rate_psi_per_s) > CL_LEARN_MAX_MAP_RATE_PSI_S)
+    {
+      cl_learn_steady_since_ms = 0;
+    }
+
     portENTER_CRITICAL(&dataMux);
     map_sensor_fault = rx_map_fault;
     front_map_adc = rx_map_adc;
@@ -933,6 +1085,10 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
     if (baro_in_range)
     {
       baro_psi = parsed_baro;
+    }
+    else if (!rx_map_fault && !isBaroValid(baro_psi))
+    {
+      baro_psi = DEFAULT_BARO_PSI;
     }
     can_rx_dropped_frames += seq_dropped;
     lastVacPacketTime = rxNow;
@@ -1117,6 +1273,11 @@ static void canRxTask(void *pvParameters)
       prev_05_map_valid = false;
       map_rate_psi_per_s = 0.0f;
       cl_session_learn_samples = 0;
+      cl_learn_steady_since_ms = 0;
+      if (!cl_baseline_learned)
+      {
+        cl_init_learn_samples = 0;
+      }
       clearInjHistory();
     }
     else

@@ -30,6 +30,8 @@ constexpr uint8_t map_pin = A3;
 #define MAP_READ_INTERVAL_MS 20
 #define MAP_FAULT_MIN_ADC 10   // Broken wire / ground short
 #define MAP_FAULT_MAX_ADC 1015 // 5V short / disconnected pull-up
+#define BARO_BOOT_CALIB_MS   150UL  // Fast pre-crank baro capture (~7 MAP samples) before 500ms COLD_CRANK_PRIME_MS
+#define BARO_RECALIB_STOP_MS 1000UL // Post-run stop dwell so intake vacuum fully equalizes before re-calibrating
 
 float map_adc_avg = (float)MAP_CALIB_ATM_DEFAULT;
 uint16_t map_atm_adc = MAP_CALIB_ATM_DEFAULT;
@@ -362,6 +364,11 @@ void loop()
   static bool map_first_read_done = false;
   static bool map_initialized = false;
   static unsigned long rpm_zero_since_ms = 0;
+  static bool ever_saw_rpm = false;
+  if (rpm > 0 || has_rpm_edge)
+  {
+    ever_saw_rpm = true;
+  }
   if (rpm == 0)
   {
     if (rpm_zero_since_ms == 0)
@@ -394,9 +401,12 @@ void loop()
         map_adc_avg += (map_raw - map_adc_avg) * MAP_EMA_ALPHA;
       }
 
-      // Atmospheric baseline: require >= 1s continuous RPM == 0 so transient resets/stalls don't snap live vacuum
+      // Atmospheric baseline: capture rapidly on initial pre-crank key-on, otherwise require >= 1s stop dwell
+      unsigned long required_baro_ms = (!baro_calibrated && !ever_saw_rpm)
+                                           ? BARO_BOOT_CALIB_MS
+                                           : BARO_RECALIB_STOP_MS;
       if (rpm == 0 && rpm_zero_since_ms != 0 &&
-          (currentMillis - rpm_zero_since_ms >= 1000UL) &&
+          (currentMillis - rpm_zero_since_ms >= required_baro_ms) &&
           map_adc_avg >= 500.0f && map_adc_avg <= 950.0f)
       {
         map_atm_adc = (uint16_t)(map_adc_avg + 0.5f);
@@ -843,19 +853,14 @@ void loop()
   {
     // Atomic snapshot of cumulative counters (staggered >= 4ms from other frames so MCP2515 TXB0 is
     // guaranteed idle and SPI transactions never run back-to-back in the same loop pass).
-    // Only update injector snapshot when injector is not mid-fire (!inj_active)
-    // to guarantee inj_time and inj_pulses reflect only complete pulses.
-    // If mid-fire, re-send last snapshot (Display MCU computes delta=0 and
-    // defers the fuel to the next 50ms packet — seamless with cumulative counters).
-    static uint32_t inj_time_snap = 0;
-    static uint16_t inj_pulses_snap = 0;
+    // ISR updates total_inj_time_us and total_inj_pulses atomically on injector close only,
+    // so disabling interrupts always snapshots complete pulses even while inj_active is true.
+    uint32_t inj_time_snap;
+    uint16_t inj_pulses_snap;
     uint16_t spd_pulses_snap;
     noInterrupts();
-    if (!inj_active)
-    {
-      inj_time_snap = total_inj_time_us;
-      inj_pulses_snap = total_inj_pulses;
-    }
+    inj_time_snap = total_inj_time_us;
+    inj_pulses_snap = total_inj_pulses;
     spd_pulses_snap = (uint16_t)total_spd_pulses;
     interrupts();
 

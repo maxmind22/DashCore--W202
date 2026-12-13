@@ -1,6 +1,7 @@
 #include "config.h"
 #include "globals.h"
 #include "display.h"
+#include "acc_display.h"
 #include "regulator.h"
 #include "pushstart.h"
 #include "menu.h"
@@ -144,6 +145,16 @@ void setup()
   tv.begin();
   tv.copyAfterSwap = true;
 
+  bool cl_ve_invalid = false;
+  for (int i = 0; i < CL_VE_NUM_BINS; i++)
+  {
+    if (isnan(cl_ve_trim[i]) || isinf(cl_ve_trim[i]) ||
+        cl_ve_trim[i] < CL_VE_TRIM_MIN || cl_ve_trim[i] > CL_VE_TRIM_MAX)
+    {
+      cl_ve_invalid = true;
+      break;
+    }
+  }
   if (rtc_trip_magic != RTC_TRIP_MAGIC_KEY || isnan(total_fuel_liters) ||
       isnan(total_distance_km) || isnan(total_fuel_saved_liters) ||
       isnan(last_known_avg_l_100km) || last_known_avg_l_100km < 3.0f ||
@@ -152,7 +163,8 @@ void setup()
       isnan(last_active_inj_pulse_us) || last_active_inj_pulse_us < 500.0f ||
       last_active_inj_pulse_us > 10000.0f || isnan(cl_inj_us_per_psi) ||
       cl_inj_us_per_psi < CL_INJ_US_PER_PSI_MIN ||
-      cl_inj_us_per_psi > CL_INJ_US_PER_PSI_MAX)
+      cl_inj_us_per_psi > CL_INJ_US_PER_PSI_MAX ||
+      cl_ve_invalid || isnan(baro_psi) || isinf(baro_psi))
   {
     loadTripDataFromNVS(); // Reads double keys (migrates legacy float keys) and sanitizes values
     rtc_trip_magic = RTC_TRIP_MAGIC_KEY;
@@ -211,43 +223,8 @@ void loop()
   if (!isMenuActive() && last_clear < 6)
   {
     tv.fillScreen(0x00);
-    drawStaticGauge();
     last_clear++;
     bootScreenCleared = true;
-  }
-
-  // Show abnormal reset reason (if any) for 30 s once the initial screen clears are done
-  static unsigned long resetLabelShownAt = 0;
-  static bool resetLabelDrawn = false;
-  if (!isMenuActive() && abnormalResetLabel != nullptr && last_clear >= 6)
-  {
-    if (resetLabelShownAt == 0)
-    {
-      resetLabelShownAt = (now != 0) ? now : 1;
-    }
-    if (now - resetLabelShownAt >= 30000)
-    {
-      if (resetLabelDrawn)
-      {
-        tv.fillRect(182, 78, 6 * 12, 8, 0x00);
-        resetLabelDrawn = false;
-      }
-      abnormalResetLabel = nullptr;
-    }
-    else if (!resetLabelDrawn)
-    {
-      tv.setCursor(182, 78);
-      tv.setTextColor(0xE0, 0x00);
-      tv.print(abnormalResetLabel);
-      resetLabelDrawn = true;
-    }
-  }
-
-  // Clear reset message after 5 seconds
-  if (!isMenuActive() && resetPrintTime && now - resetPrintTime >= 5000)
-  {
-    tv.fillRect(WARNING_X + 40, WARNING_Y + 50, 66, 8, 0x00);
-    resetPrintTime = 0;
   }
 
   tv.waitForFrame();
@@ -415,34 +392,100 @@ void loop()
     }
   }
 
+  bool accHudMode = !isCanActiveState(currentState);
+  bool drawNormalHud = !menuOpen && !accHudMode;
+  static bool lastHudModeInit = false;
+  static bool lastAccHudMode = false;
+  bool hudModeChanged = !lastHudModeInit || (accHudMode != lastAccHudMode);
+
+  static unsigned long resetLabelShownAt = 0;
+  static bool resetLabelDrawn = false;
+
   static bool hudForceMetricsRedraw = false;
   static bool hudForceRpmRedraw = false;
   static bool hudForceFuelRedraw = false;
   static bool forceHudCacheReset = false;
-  if (menuClosedNow || (bootScreenCleared && !menuOpen))
+
+  if (!menuOpen)
   {
-    if (menuClosedNow)
+    if (accHudMode)
     {
-      tv.fillScreen(0x00);
-      drawStaticGauge();
-      resetPrintTime = 0;
-      resetLabelDrawn = false;
+      if (hudModeChanged || menuClosedNow || bootScreenCleared)
+      {
+        if (hudModeChanged || menuClosedNow)
+        {
+          tv.fillScreen(0x00);
+        }
+        resetAccDisplayCache(hudModeChanged && (!lastHudModeInit || !lastAccHudMode));
+        resetPrintTime = 0;
+        resetLabelDrawn = false;
+      }
+      lastAccHudMode = true;
+      lastHudModeInit = true;
     }
-    resetWarningsDisplayCache();
-    last_spd = -1;
-    last_v = -1;
-    last_t = -1;
-    hudForceMetricsRedraw = true;
-    hudForceRpmRedraw = true;
-    hudForceFuelRedraw = true;
-    forceHudCacheReset = true;
+    else
+    {
+      if (hudModeChanged || menuClosedNow || bootScreenCleared)
+      {
+        if (hudModeChanged || menuClosedNow)
+        {
+          tv.fillScreen(0x00);
+        }
+        drawStaticGauge();
+        resetPrintTime = 0;
+        resetLabelDrawn = false;
+        resetWarningsDisplayCache();
+        last_spd = -1;
+        last_v = -1;
+        last_t = -1;
+        hudForceMetricsRedraw = true;
+        hudForceRpmRedraw = true;
+        hudForceFuelRedraw = true;
+        forceHudCacheReset = true;
+      }
+      lastAccHudMode = false;
+      lastHudModeInit = true;
+    }
   }
+
+  // Show abnormal reset reason (if any) for 30 s once initial screen clears are done
+  if (abnormalResetLabel != nullptr && last_clear >= 6)
+  {
+    if (resetLabelShownAt == 0)
+    {
+      resetLabelShownAt = (now != 0) ? now : 1;
+    }
+    if (now - resetLabelShownAt >= 30000)
+    {
+      if (drawNormalHud && resetLabelDrawn)
+      {
+        tv.fillRect(182, 78, 6 * 12, 8, 0x00);
+      }
+      resetLabelDrawn = false;
+      abnormalResetLabel = nullptr;
+    }
+    else if (drawNormalHud && !resetLabelDrawn)
+    {
+      tv.setCursor(182, 78);
+      tv.setTextColor(0xE0, 0x00);
+      tv.print(abnormalResetLabel);
+      resetLabelDrawn = true;
+    }
+  }
+
+  // Clear reset message after 5 seconds
+  if (drawNormalHud && resetPrintTime && now - resetPrintTime >= 5000)
+  {
+    tv.fillRect(WARNING_X + 40, WARNING_Y + 50, 66, 8, 0x00);
+    resetPrintTime = 0;
+  }
+
   if (fuelJustBecameValid)
   {
     hudForceFuelRedraw = true;
   }
 
-  if (!menuOpen && (spd != last_spd || lastTime == 0))
+  if (drawNormalHud && (spd != last_spd || lastTime == 0))
   {
     // Clear previous speed number area (prevents character overlap with custom fonts)
     tv.fillRect(80, 149, 85, 38, 0x00);
@@ -475,7 +518,7 @@ void loop()
     last_bufI[0] = '\0';
     last_bufInj[0] = '\0';
   }
-  if (!menuOpen && (now - lastMetricsUpdateTime >= DISPLAY_METRICS_UPDATE_MS || hudForceMetricsRedraw))
+  if (drawNormalHud && (now - lastMetricsUpdateTime >= DISPLAY_METRICS_UPDATE_MS || hudForceMetricsRedraw))
   {
     // Voltage
     float volts = local_voltage_filtered;
@@ -554,7 +597,7 @@ void loop()
                    !local_map_fault && local_baro_valid;
 
   // Vacuum PSI readout: constantly visible, shows "VAC: --- " if disconnected or invalid
-  if (!menuOpen)
+  if (drawNormalHud)
   {
     char bufVac[16];
     if (vac_valid)
@@ -588,6 +631,7 @@ void loop()
   float eff_eco_clear = getEcoClearVacPsi(local_baro);
   float enrich_min_map_psi = getEcoEnrichMinMapPsi(local_baro);
   float enrich_clear_map_psi = getEcoEnrichClearMapPsi(local_baro);
+  float wot_assist_map_psi = getEcoWotAssistMapPsi(local_baro);
   float live_map_psi = local_baro - local_vac;
   float enrich_ratio = (local_cl_base >= CL_INJ_US_PER_PSI_MIN)
                            ? (local_live_ratio / local_cl_base)
@@ -595,7 +639,7 @@ void loop()
   bool env_valid = isCanActiveState(currentState) &&
                    isCanPacketFresh(now, local_last_env, FRONT_MCU_TIMEOUT_MS);
   bool engine_warm_cl = env_valid &&
-                        (local_temp >= CL_LEARN_MIN_TEMP_C) &&
+                        (local_temp >= ECO_MIN_TEMP_C) &&
                         (lastEngineStartTime == 0 ||
                          ((int32_t)(now - lastEngineStartTime) >= (int32_t)ECO_POST_START_GRACE_MS));
   bool inj_ratio_valid = local_cl_learned &&
@@ -610,8 +654,13 @@ void loop()
     bool cleared = false;
     if (inj_ratio_valid)
     {
-      triggered = (live_map_psi >= enrich_min_map_psi) && (enrich_ratio >= ECO_ENRICH_RATIO_WARN);
-      cleared = (live_map_psi < enrich_clear_map_psi) || (enrich_ratio <= ECO_ENRICH_RATIO_CLEAR);
+      bool primary_enrich = (live_map_psi >= enrich_min_map_psi) &&
+                            (enrich_ratio >= ECO_ENRICH_RATIO_WARN);
+      bool wot_assist_enrich = (live_map_psi >= wot_assist_map_psi) &&
+                               (enrich_ratio >= ECO_WOT_ASSIST_RATIO_WARN);
+      triggered = primary_enrich || wot_assist_enrich;
+      cleared = (live_map_psi < enrich_clear_map_psi) ||
+                (enrich_ratio <= ECO_ENRICH_RATIO_CLEAR);
     }
     else
     {
@@ -657,7 +706,7 @@ void loop()
   eco_beep_active = eco_warning_latched && (eco_zone_ms >= ECO_BEEP_DELAY_MS);
 
   bool eco_should_draw = eco_warning_active && eco_flash_state;
-  if (!menuOpen && eco_should_draw != eco_warning_drawn)
+  if (drawNormalHud && eco_should_draw != eco_warning_drawn)
   {
     if (eco_should_draw)
     {
@@ -815,7 +864,7 @@ void loop()
     was_starter_metrics_drawn = false;
   }
 
-  if (!menuOpen && show_crank_amps)
+  if (drawNormalHud && show_crank_amps)
   {
     if (!was_cranking_amps_drawn)
     {
@@ -836,13 +885,13 @@ void loop()
       was_cranking_amps_drawn = true;
     }
   }
-  else if (!menuOpen && was_cranking_amps_drawn)
+  else if (drawNormalHud && was_cranking_amps_drawn)
   {
     tv.fillRect(5, 70, 96, 8, 0x00);
     was_cranking_amps_drawn = false;
   }
 
-  if (!menuOpen && show_crank_amps && hasStarterForDisplay)
+  if (drawNormalHud && show_crank_amps && hasStarterForDisplay)
   {
     if (!was_starter_metrics_drawn)
     {
@@ -886,7 +935,7 @@ void loop()
       was_starter_metrics_drawn = true;
     }
   }
-  else if (!menuOpen && was_starter_metrics_drawn)
+  else if (drawNormalHud && was_starter_metrics_drawn)
   {
     tv.fillRect(5, 80, 102, 8, 0x00);
     was_starter_metrics_drawn = false;
@@ -902,7 +951,7 @@ void loop()
   {
     last_drawn_rpm = -1;
   }
-  if (!menuOpen && (now - lastRpmUpdateTime >= RPM_UPDATE_INTERVAL_MS || hudForceRpmRedraw))
+  if (drawNormalHud && (now - lastRpmUpdateTime >= RPM_UPDATE_INTERVAL_MS || hudForceRpmRedraw))
   {
     if (current_rpm != last_drawn_rpm)
     {
@@ -1062,7 +1111,7 @@ void loop()
     last_avg_l_100km = 0.0f;
   }
 
-  if (!menuOpen && (doFuelCompute || hudForceFuelRedraw))
+  if (drawNormalHud && (doFuelCompute || hudForceFuelRedraw))
   {
     int16_t fill = fuel_level_valid
                        ? (int16_t)map(percent, 0, 100, 0, FUEL_HEIGHT - 4)
@@ -1244,9 +1293,14 @@ void loop()
     last_t = t;
     hudForceFuelRedraw = false;
   }
-  if (!menuOpen)
+  if (drawNormalHud)
   {
     warnings(now);
+  }
+  else if (!menuOpen && accHudMode)
+  {
+    renderAccDisplay(now, local_voltage_filtered, local_current_A_filtered,
+                     fuel_percent_f, abnormalResetLabel);
   }
 
   // Mirror RUNNING state into reset-surviving RTC memory for crash recovery in setup()

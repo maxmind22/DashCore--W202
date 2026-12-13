@@ -176,6 +176,8 @@ The ATmega328P Pin D5 outputs a 500Hz PWM signal mapped from engine coolant temp
     Multiplier: 0.0005422V/bit  Offset: 2500mV (4mV/A)  0% -> 100% Linearization
 ```
 
+> **Battery Note (No BMS):** The 4S LiFePO4 start battery is connected directly without a BMS (no BMS charge/discharge FET disconnect). The ESP32 regulator and its physical field safety relay are the sole overvoltage and overcurrent protection for the cells.
+
 ---
 
 ### 3. IR2110PBF Gate Driver IC & Field MOSFET Switching Subsystem

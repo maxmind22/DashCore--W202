@@ -40,17 +40,20 @@
 #define FRONT_MCU_RESET_HOLD_MS 30000UL    // Hold "FRONT MCU RESET" HUD alert for 30 s
 
 // --- Alternator Regulator Constants ---
+// NOTE: The 4S LiFePO4 start battery has NO BMS (no charge/discharge FET disconnect).
+// This software regulator + field safety relay is the sole OV/OC protection for the cells.
 #define REGULATOR_V_TARGET 13.60f           // LiFePO4 safe full absorption voltage (3.40V/cell)
 #define REGULATOR_I_LIMIT 20.00f            // Maximum continuous battery charging current (A)
 #define REGULATOR_I_LIMIT_REGEN 28.00f             // Boosted battery charge ceiling (A) during DFCO decel (A/C OFF, >= 1400 RPM)
 #define REGULATOR_REGEN_MIN_RPM 1400               // Min RPM for DFCO regen boost (ensures strong alternator cooling fan airflow)
 #define REGULATOR_OC_BOOST_THRESHOLD_REGEN_A 32.0f // Dynamic OC pullback threshold during DFCO regen (+4A above 28A, 8A span to 40A trip)
-#define REGULATOR_V_EMERGENCY 14.20f        // Emergency hardware cut threshold (V)
-#define REGULATOR_V_EMERGENCY_HARD 14.60f   // Fast hardware-fault cut threshold (V) for shorted field MOSFET / runaway
+#define REGULATOR_V_PWM_CUT 13.95f          // Early immediate software PWM cut ceiling before 14.00V
+#define REGULATOR_V_EMERGENCY 14.15f        // Emergency hardware cut threshold (V)
+#define REGULATOR_V_EMERGENCY_HARD 14.40f   // Fast hardware-fault cut threshold (V) for shorted field MOSFET / runaway
 #define REGULATOR_RELAY_COOLDOWN_MS 5000    // Latch duration to prevent relay chatter (ms)
-#define REGULATOR_RELAY_RESET_V 13.80f      // Relay re-engages below 13.80V (above LiFePO4 resting/13.60V target, 0.40V below 14.20V emergency)
-#define REGULATOR_EMERGENCY_OV_MS 180UL     // Continuous >= 14.20V duration (ms) to latch emergency field relay (allows dynamic pullback + rotor decay)
-#define REGULATOR_EMERGENCY_OV_HARD_MS 60UL // Continuous >= 14.60V duration (ms) for fast hardware-fault relay trip
+#define REGULATOR_RELAY_RESET_V 13.80f      // Relay re-engages below 13.80V (above LiFePO4 resting/13.60V target)
+#define REGULATOR_EMERGENCY_OV_MS 120UL     // Continuous >= 14.15V duration (ms) to latch emergency field relay
+#define REGULATOR_EMERGENCY_OV_HARD_MS 35UL // Continuous >= 14.40V duration (ms) for fast hardware-fault relay trip
 #define REGULATOR_EMERGENCY_OC_MS 250UL     // Continuous > 40.0A duration (ms) to latch emergency relay (allows dynamic pullback + rotor decay)
 #define REGULATOR_EMERGENCY_OV_MIN_SAMPLES 3      // Minimum valid ADC samples for >= 14.20V OV trip
 #define REGULATOR_EMERGENCY_OV_HARD_MIN_SAMPLES 2 // Minimum valid ADC samples for >= 14.60V hard OV trip
@@ -64,14 +67,17 @@
 #define REGULATOR_OC_BOOST_SPAN_A 15.0f         // Overshoot span above boost threshold (25A -> 40A) to reach full dynamic response
 #define REGULATOR_OC_KP_BOOST_MAX 35.0f         // Additional progressive proportional pullback above 25A (counts/A at full scale)
 #define REGULATOR_OC_KI_BOOST_MAX 28.0f         // Additional integral unwind gain above 25A (counts/(A·s) at full scale)
-#define REGULATOR_OV_RAMP_DOWN_MAX_PER_SEC 10000.0f // Peak dynamic downward slew during OV guard (arrests rotor flux before 14.20V)
-#define REGULATOR_OV_GUARD_THRESHOLD_V 14.00f       // Fast median-filtered voltage (V) above which soft OV ceiling trim engages (leaves <=14.0V transients undisturbed)
-#define REGULATOR_OV_GUARD_SPAN_V 0.25f             // Overshoot span above guard threshold (14.00V -> 14.25V) for full OV trim & ramp-down boost
-#define REGULATOR_OV_GUARD_KP_MAX 5000.0f           // Progressive proportional PWM trim above 14.00V (counts/V at full scale)
-#define REGULATOR_OV_KD_BOOST 90.0f                 // Rising dV/dt lead gain (counts/(V/s)), gated strictly above 14.00V
-#define REGULATOR_OV_DV_DEADBAND_V_S 1.0f           // Rising dV/dt deadband (V/s) above OV guard threshold
-#define REGULATOR_OV_DV_SPAN_V_S 5.0f               // Rising dV/dt span (V/s) above deadband for full OV ramp-down boost
-#define REGULATOR_OV_EMERG_UNWIND_PER_S 400.0f      // Moderate inner integrator unwind rate (PWM counts/s) while v_fast_med >= 14.20V
+#define REGULATOR_OV_RAMP_DOWN_MAX_PER_SEC 15000.0f // Peak dynamic downward slew during OV guard (arrests rotor flux before 13.95V)
+#define REGULATOR_OV_DV_ARM_V 13.68f                // Arm rising dV/dt lead just above 13.60V target
+#define REGULATOR_OV_GUARD_THRESHOLD_V 13.75f       // Fast median-filtered voltage (V) above which OV ceiling trim engages
+#define REGULATOR_OV_GUARD_SPAN_V 0.20f             // Overshoot span above guard threshold (13.75V -> 13.95V) for full OV trim & ramp-down boost
+#define REGULATOR_OV_GUARD_KP_BASE 1500.0f          // Immediate linear proportional PWM trim above 13.75V (counts/V)
+#define REGULATOR_OV_GUARD_KP_BOOST 3500.0f         // Progressive proportional boost up to 5000 counts/V at 13.95V
+#define REGULATOR_OV_GUARD_KI_UNWIND 1500.0f        // Active inner integrator unwind rate above 13.75V (counts/(V·s))
+#define REGULATOR_OV_KD_BOOST 55.0f                 // Rising dV/dt lead gain (counts/(V/s)), gated above 13.68V
+#define REGULATOR_OV_DV_DEADBAND_V_S 1.0f           // Rising dV/dt deadband (V/s) above OV arm threshold
+#define REGULATOR_OV_DV_SPAN_V_S 4.0f               // Rising dV/dt span (V/s) above deadband for full OV ramp-down boost
+#define REGULATOR_OV_EMERG_UNWIND_PER_S 1500.0f     // Fast inner integrator unwind rate (PWM counts/s) during >= 13.95V PWM cut
 #define REGULATOR_UV_RAMP_UP_MAX_PER_SEC 1000.0f    // Faster upward slew on heavy load turn-on (guarded on active battery discharge)
 #define REGULATOR_UV_RAMP_THRESHOLD_V 13.45f        // Voltage (V) below which load-step upward slew boost can engage
 #define REGULATOR_UV_RAMP_SPAN_V 0.45f              // Undervoltage span (13.45V -> 13.00V) for full voltage scale
@@ -105,11 +111,13 @@ inline bool isBaroValid(float b = baro_psi) {
 // --- Alternator Regulator Calibration ---
 #define CURRENT_SENSOR_OFFSET_MV 2495.44f  // FS500E2T zero-current offset (calibrated from 2500.0 nominal)
 #define CURRENT_SENSOR_MV_PER_A  4.0f      // FS500E2T sensitivity (mV per Amp)
-#define VOLTAGE_EMA_ALPHA        0.85f     // Voltage EMA coefficient (~9ms tau @ ~17ms loop)
-#define CURRENT_EMA_ALPHA        0.60f     // Current EMA coefficient (~18.5ms tau @ ~17ms loop, fast surge response)
+#define VOLTAGE_EMA_ALPHA        0.75f     // Voltage EMA coefficient (~5ms tau @ ~7ms 860SPS loop)
+#define CURRENT_EMA_ALPHA        0.40f     // Current EMA coefficient (~14ms tau @ ~7ms 860SPS loop)
 
 // --- Cascaded Outer Slow Voltage Loop (sets I_cmd -> 0A at 13.60V) ---
-#define REGULATOR_V_CHG_TAU_S      0.75f  // Heavy dt-invariant LPF time constant (s) for charging voltage reference
+#define REGULATOR_V_CHG_TAU_S      0.75f  // Heavy dt-invariant LPF time constant (s) for <= 13.60V cruise voltage tracking
+#define REGULATOR_V_CHG_OV_TAU_S   0.06f  // Fast symmetric tracking time constant (s) above 13.60V target
+#define REGULATOR_DV_DT_TAU_S      0.025f // dt-invariant 25ms LPF time constant (s) for dV/dt lead
 #define REGULATOR_CV_KP_A_PER_V    60.0f  // Outer CV proportional gain (A per Volt error)
 #define REGULATOR_CV_KI_A_PER_VS   25.0f  // Outer CV integral gain (A per Volt·second error)
 #define REGULATOR_CV_I_CMD_MIN     -4.0f  // Lower bound on outer current command (A): cancels Hall zero-offset drift & settles cleanly to 13.60V
@@ -221,6 +229,12 @@ struct ChargeLiveDiag
 #define CAN_HEALTH_SEND_INTERVAL_MS 200
 #define REGULATOR_HEARTBEAT_TIMEOUT_MS 500
 #define DISPLAY_METRICS_UPDATE_MS 250
+#define ACC_DISPLAY_UPDATE_MS 250UL        // Live ACC telemetry redraw cadence (4 Hz)
+#define ACC_SPARKLINE_INTERVAL_MS 2000UL   // Voltage trend sparkline sample interval (2s x 64 = ~2m window)
+#define ACC_CARD_CYCLE_MS 6000UL           // Auto-rotate interval for ACC smart info deck
+#define ACC_BATT_GOOD_V 13.00f             // Healthy LiFePO4 resting/light-load voltage
+#define ACC_BATT_WARN_V 12.50f             // Caution LiFePO4 ACC voltage
+#define ACC_BATT_LOW_WARN_V 12.00f         // Low LiFePO4 ACC voltage alert threshold
 #define FUEL_UPDATE_INTERVAL_MS 1000
 #define RPM_UPDATE_INTERVAL_MS 500
 
@@ -253,34 +267,43 @@ struct ChargeLiveDiag
 #define VACUUM_DISPLAY_Y 38
 // Closed-Loop (lambda = 1.0) Injector-Opening-to-Effective-MAP Ratio Model:
 // With a vacuum-referenced 3.8 bar FPR, net injector pulse per PSI of effective manifold pressure
-// ((MAP - CL_RESIDUAL_PRESSURE_RATIO * baro) * ve_rel(rpm)) is constant (~900 us/PSI on M111 2.0L)
-// in closed loop. When the Bosch HFM ECU leaves closed loop for open-loop enrichment (lambda <= 0.86),
-// actual normalized injector opening jumps >= 16% above the self-learned closed-loop baseline.
+// ((MAP - CL_RESIDUAL_PRESSURE_RATIO * baro) * ve_rel(rpm) * cl_ve_trim(rpm)) is constant
+// (~900 us/PSI on M111 2.0L) in closed loop. When the Bosch HFM ECU leaves closed loop for
+// open-loop enrichment, actual normalized injector opening jumps above the self-learned baseline.
+#define DEFAULT_BARO_PSI             14.70f   // Sea-level fallback baro while Front MCU calibration is pending
 #define BASELINE_CL_INJ_US_PER_PSI   900.0f   // Default M111 2.0L residual- & VE-normalized closed-loop ratio (us/PSI)
 #define CL_INJ_US_PER_PSI_MIN        550.0f   // Plausibility lower bound for learned closed-loop ratio
 #define CL_INJ_US_PER_PSI_MAX        1350.0f  // Plausibility upper bound for learned closed-loop ratio
+#define CL_VE_NUM_BINS               4        // Per-RPM learned VE trim table bins (1500/2250/3000/3800 RPM)
+#define CL_VE_TRIM_MIN               0.85f    // Lower clamp for learned per-RPM VE trim multiplier
+#define CL_VE_TRIM_MAX               1.15f    // Upper clamp for learned per-RPM VE trim multiplier
 #define CL_RESIDUAL_PRESSURE_RATIO   0.08f    // Exhaust-residual pressure offset fraction of baro
 #define CL_LEARN_MIN_TEMP_C          70       // Engine fully warm (post warm-up enrichment) before learning baseline
 #define CL_LEARN_POST_START_MS       10000UL  // Post-start enrichment grace window before learning baseline
 #define CL_LEARN_MIN_RPM             1400     // Lower RPM bound of steady closed-loop learning window
 #define CL_LEARN_MAX_RPM             3800     // Upper RPM bound of steady closed-loop learning window
-#define CL_LEARN_MIN_LOAD_RATIO      0.50f    // 50% load: lower bound of steady closed-loop learning window
-#define CL_LEARN_MAX_LOAD_RATIO      0.80f    // 80% load: upper bound (well below open-loop threshold)
-#define CL_LEARN_MAX_MAP_RATE_PSI_S  3.0f     // Steady manifold pressure ceiling (PSI/s) for learning
-#define CL_LEARN_MIN_SAMPLES         40       // ~2.0s of steady warm closed-loop samples to mark baseline learned
-#define CL_SESSION_FAST_SAMPLES      30       // ~1.5s faster EMA per drive to adapt to ambient IAT/weather shifts
-#define ECO_TRANSIENT_MAP_RATE_PSI_S 4.0f     // Bidirectional tip-in & tip-out transient guard (PSI/s)
+#define CL_LEARN_MIN_LOAD_RATIO      0.40f    // 40% load: includes flat-road light cruise in closed-loop window
+#define CL_LEARN_MAX_LOAD_RATIO      0.70f    // 70% load: safely below open-loop enrichment & alternator cutoff
+#define CL_LEARN_MAX_MAP_RATE_PSI_S  2.0f     // Steady manifold pressure ceiling (PSI/s) for learning
+#define CL_LEARN_STEADY_HOLD_MS      300UL    // Continuous steady-window dwell required before updating baseline
+#define CL_LEARN_OUTLIER_CLAMP       0.10f    // Clamp per-sample baseline innovation to +/-10%
+#define CL_LEARN_MIN_SAMPLES         30       // ~1.5s of steady warm closed-loop samples to mark baseline learned
+#define CL_SESSION_FAST_SAMPLES      40       // ~2.0s session warm-up EMA to absorb ambient IAT/weather shifts first
+#define ECO_TRANSIENT_MAP_RATE_PSI_S 8.0f     // Transient tip-in/tip-out guard (PSI/s), immune to 4-cyl pulsations
+#define ECO_MIN_TEMP_C               60       // Minimum coolant temp (°C) for ECO enrichment warning evaluation
 #define ECO_MIN_RPM                  1200     // Avoid clutch-launch / anti-stall enrichment below 1200 RPM
 #define ECO_POST_START_GRACE_MS      5000UL   // Skip brief warm after-start enrichment
-#define ECO_ENRICH_MIN_LOAD_RATIO    0.82f    // Minimum load (82%, above 3.0 PSI alternator cutoff & BSFC sweet spot)
-#define ECO_ENRICH_CLEAR_LOAD_RATIO  0.78f    // Load hysteresis exit for enrichment ratio evaluation
-#define ECO_ENRICH_RATIO_WARN        1.16f    // >= +16% normalized inj opening over closed-loop baseline (lambda <= 0.86)
-#define ECO_ENRICH_RATIO_CLEAR       1.10f    // <= +10% normalized inj opening over closed-loop baseline (lambda >= 0.91)
-#define LOAD_RATIO_ECO_WARNING       0.95f    // 95% engine load: fallback-only WOT threshold when ratio unavailable/unlearned
-#define LOAD_RATIO_ECO_CLEAR         0.92f    // 92% engine load: fallback hysteresis exit
-#define ECO_SHOW_DELAY_MS            500      // Enrichment zone must persist this long before red ECO text flashes (ms)
+#define ECO_ENRICH_MIN_LOAD_RATIO    0.72f    // Minimum load (72%, catches early open-loop enrichment above 70% CL cap)
+#define ECO_ENRICH_CLEAR_LOAD_RATIO  0.68f    // Load hysteresis exit for enrichment ratio evaluation
+#define ECO_ENRICH_RATIO_WARN        1.11f    // >= +11% normalized inj opening over closed-loop baseline (lambda <= 0.90)
+#define ECO_ENRICH_RATIO_CLEAR       1.05f    // <= +5% normalized inj opening over closed-loop baseline (lambda >= 0.95)
+#define ECO_WOT_ASSIST_LOAD_RATIO    0.90f    // High-load WOT assist threshold (90% load)
+#define ECO_WOT_ASSIST_RATIO_WARN    1.07f    // >= +7% normalized inj opening at >= 90% load confirms open-loop WOT
+#define LOAD_RATIO_ECO_WARNING       0.90f    // 90% engine load: fallback-only WOT threshold when ratio unavailable/unlearned
+#define LOAD_RATIO_ECO_CLEAR         0.86f    // 86% engine load: fallback hysteresis exit
+#define ECO_SHOW_DELAY_MS            200      // Enrichment zone must persist this long before red ECO text flashes (ms)
 #define ECO_FLASH_INTERVAL_MS        200      // Flashing red ECO text ON/OFF cadence while active (ms)
-#define ECO_BEEP_DELAY_MS            1500     // Enrichment zone must persist this long before buzzer pulses (1.0s visual lead)
+#define ECO_BEEP_DELAY_MS            900      // Enrichment zone must persist this long before buzzer pulses (0.7s visual lead)
 #define ECO_BEEP_ON_MS               120      // Pulsing beep ON duration while ECO buzzer is active (ms)
 #define ECO_BEEP_OFF_MS              480      // Pulsing beep OFF duration while ECO buzzer is active (ms)
 
@@ -295,6 +318,9 @@ inline float getEcoEnrichMinMapPsi(float b = baro_psi) {
 }
 inline float getEcoEnrichClearMapPsi(float b = baro_psi) {
   return b * ECO_ENRICH_CLEAR_LOAD_RATIO;
+}
+inline float getEcoWotAssistMapPsi(float b = baro_psi) {
+  return b * ECO_WOT_ASSIST_LOAD_RATIO;
 }
 
 // --- Vacuum Leak Warning Configuration ---
@@ -414,7 +440,7 @@ constexpr float INJECTOR_FLOW_RATE_CC_MIN = 228.0f; // Rated 228 cc/min @ 3.8 ba
 constexpr uint8_t NUM_INJECTORS = 4;
 constexpr float FUEL_TANK_CAPACITY_LITERS = 62.0f;
 constexpr float DEFAULT_CONSUMPTION_L_100KM = 9.0f; // Baseline consumption (L/100km) for range estimation
-#define RTC_TRIP_MAGIC_KEY 0xCAFE4567UL
+#define RTC_TRIP_MAGIC_KEY 0xCAFE4568UL
 
 // Timeout Constants
 constexpr unsigned long STANDBY_TIMEOUT_MS = 60000;        // 1 Minute

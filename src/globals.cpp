@@ -57,6 +57,7 @@ RTC_DATA_ATTR volatile float last_active_dfco_map_psi = 0.0f;
 RTC_DATA_ATTR volatile float cl_inj_us_per_psi = BASELINE_CL_INJ_US_PER_PSI;
 volatile float live_inj_us_per_psi = BASELINE_CL_INJ_US_PER_PSI;
 RTC_DATA_ATTR volatile bool cl_baseline_learned = false;
+RTC_DATA_ATTR volatile float cl_ve_trim[CL_VE_NUM_BINS] = {1.0f, 1.0f, 1.0f, 1.0f};
 
 int16_t spd = 0;
 volatile uint16_t spd_t = 0;

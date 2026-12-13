@@ -23,6 +23,16 @@ void resetWarningsDisplayCache()
   warningsCacheResetPending = true;
 }
 
+bool stepBootChime(unsigned long now)
+{
+  if (now >= 1000 && boot_chime <= 70)
+  {
+    boot_chime++;
+    return true;
+  }
+  return false;
+}
+
 static const char *adcFailCodeStr(uint8_t code)
 {
   switch (code)
@@ -853,9 +863,8 @@ void warnings(unsigned long now)
   }
 
   //---------- ring boot chime  ---------
-  if (now >= 1000 && boot_chime <= 70)
+  if (stepBootChime(now))
   {
-    boot_chime++;
     buzzer_state = true;
   }
   if (!isTonePlaying())

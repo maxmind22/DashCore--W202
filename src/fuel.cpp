@@ -90,10 +90,16 @@ void loadTripDataFromNVS() {
   measured_idle_l_per_hr = prefs.getFloat("idle_lh", BASELINE_IDLE_FUEL_L_PER_HR);
   float saved_dfco_us = prefs.getFloat("dfco_us", 1500.0f);
   float saved_dfco_map = prefs.getFloat("dfco_map", 0.0f);
-  bool has_cl_norm = prefs.isKey("cl_norm_psi");
+  float saved_baro = prefs.getFloat("baro_psi", 0.0f);
+  bool has_cl_norm = prefs.isKey("cl_base_v2");
   float saved_cl_us_psi = has_cl_norm
-                              ? prefs.getFloat("cl_norm_psi", BASELINE_CL_INJ_US_PER_PSI)
+                              ? prefs.getFloat("cl_base_v2", BASELINE_CL_INJ_US_PER_PSI)
                               : BASELINE_CL_INJ_US_PER_PSI;
+  float saved_cl_ve[CL_VE_NUM_BINS];
+  static const char *const ve_keys[CL_VE_NUM_BINS] = {"cl_ve0", "cl_ve1", "cl_ve2", "cl_ve3"};
+  for (int i = 0; i < CL_VE_NUM_BINS; i++) {
+    saved_cl_ve[i] = prefs.getFloat(ve_keys[i], 1.0f);
+  }
   starter_base_r_mohm = prefs.getFloat("str_r_m", 0.0f);
   starter_base_lat_ms = prefs.getFloat("str_lat", 40.0f);
   starter_base_samples = prefs.getUShort("str_cnt", 0);
@@ -142,12 +148,34 @@ void loadTripDataFromNVS() {
   if (!saved_cl_learned) {
     saved_cl_us_psi = BASELINE_CL_INJ_US_PER_PSI;
   }
+  bool cl_ve_valid = saved_cl_learned;
+  if (cl_ve_valid) {
+    for (int i = 0; i < CL_VE_NUM_BINS; i++) {
+      if (isnan(saved_cl_ve[i]) || isinf(saved_cl_ve[i]) ||
+          saved_cl_ve[i] < CL_VE_TRIM_MIN || saved_cl_ve[i] > CL_VE_TRIM_MAX) {
+        cl_ve_valid = false;
+        break;
+      }
+    }
+  }
+  if (!cl_ve_valid) {
+    for (int i = 0; i < CL_VE_NUM_BINS; i++) {
+      saved_cl_ve[i] = 1.0f;
+    }
+  }
+  bool saved_baro_ok = !isnan(saved_baro) && !isinf(saved_baro) && isBaroValid(saved_baro);
   portENTER_CRITICAL(&dataMux);
   last_active_inj_pulse_us = saved_dfco_us;
   last_active_dfco_map_psi = saved_dfco_map;
   cl_inj_us_per_psi = saved_cl_us_psi;
   live_inj_us_per_psi = saved_cl_us_psi;
   cl_baseline_learned = saved_cl_learned;
+  for (int i = 0; i < CL_VE_NUM_BINS; i++) {
+    cl_ve_trim[i] = saved_cl_ve[i];
+  }
+  if (saved_baro_ok) {
+    baro_psi = saved_baro;
+  }
   portEXIT_CRITICAL(&dataMux);
 }
 
@@ -157,6 +185,11 @@ void saveTripDataToNVS() {
   float dfco_map = last_active_dfco_map_psi;
   float cl_us_psi = cl_inj_us_per_psi;
   bool cl_learned = cl_baseline_learned;
+  float ve_trim_snap[CL_VE_NUM_BINS];
+  for (int i = 0; i < CL_VE_NUM_BINS; i++) {
+    ve_trim_snap[i] = cl_ve_trim[i];
+  }
+  float baro_snap = baro_psi;
   portEXIT_CRITICAL(&dataMux);
 
   if (esp_task_wdt_status(nullptr) == ESP_OK) {
@@ -172,8 +205,15 @@ void saveTripDataToNVS() {
   prefs.putFloat("idle_lh", measured_idle_l_per_hr);
   prefs.putFloat("dfco_us", dfco_us);
   prefs.putFloat("dfco_map", dfco_map);
+  if (isBaroValid(baro_snap)) {
+    prefs.putFloat("baro_psi", baro_snap);
+  }
   if (cl_learned) {
-    prefs.putFloat("cl_norm_psi", cl_us_psi);
+    prefs.putFloat("cl_base_v2", cl_us_psi);
+    static const char *const ve_keys[CL_VE_NUM_BINS] = {"cl_ve0", "cl_ve1", "cl_ve2", "cl_ve3"};
+    for (int i = 0; i < CL_VE_NUM_BINS; i++) {
+      prefs.putFloat(ve_keys[i], ve_trim_snap[i]);
+    }
   }
   prefs.putFloat("str_r_m", starter_base_r_mohm);
   prefs.putFloat("str_lat", starter_base_lat_ms);
