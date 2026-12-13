@@ -10,10 +10,35 @@ struct CalibrationPoint {
   float percent;
 };
 
+// Analytical W202 62L saddle-tank + 330 ohm divider linearization:
+//   Circuit: +5.0 V -> 330 ohm -> ADS1115 A2 (GAIN_ONE, 0.125 mV/LSB) ->
+//            W202 dual series lever-arm senders (B4/1 + B4/2) -> GND
+//   Measured endpoints: 0% (raw 1326, ~11.3 ohm), 100% (raw 21900, ~399.3 ohm)
+//   Tank model: 62L saddle tank (bridge @ ~46% height, ~34% / ~21L in tapered
+//   lower lobes with smooth Venturi siphon transfer, +/-48 deg float-arm arc).
+//   Validated near empty: raw ~5256 (~50 ohm) -> ~5.5% (~3.4L vs ~3.5L actual).
 static constexpr CalibrationPoint calibrationTable[] = {
-    {1326, 0.0f},   {3383, 4.9f},   {5440, 10.5f},  {7498, 16.8f},
-    {9555, 23.9f},  {11613, 35.4f}, {13670, 50.2f}, {15727, 64.4f},
-    {17785, 78.0f}, {19842, 90.5f}, {21900, 100.0f},
+    {1326, 0.0f},   //   0% ( 0.0 L, ~ 11.3 ohm, 0.166 V)
+    {5022, 5.0f},   //   5% ( 3.1 L, ~ 47.4 ohm, 0.628 V)
+    {7359, 10.0f},  //  10% ( 6.2 L, ~ 74.4 ohm, 0.920 V)
+    {9239, 15.0f},  //  15% ( 9.3 L, ~ 99.1 ohm, 1.155 V)
+    {11091, 20.0f}, //  20% (12.4 L, ~126.6 ohm, 1.386 V)
+    {12685, 25.0f}, //  25% (15.5 L, ~153.2 ohm, 1.586 V)
+    {13906, 30.0f}, //  30% (18.6 L, ~175.9 ohm, 1.738 V)
+    {14806, 35.0f}, //  35% (21.7 L, ~193.9 ohm, 1.851 V)
+    {15510, 40.0f}, //  40% (24.8 L, ~209.0 ohm, 1.939 V)
+    {16136, 45.0f}, //  45% (27.9 L, ~223.1 ohm, 2.017 V)
+    {16718, 50.0f}, //  50% (31.0 L, ~237.0 ohm, 2.090 V)
+    {17275, 55.0f}, //  55% (34.1 L, ~250.8 ohm, 2.159 V)
+    {17808, 60.0f}, //  60% (37.2 L, ~264.8 ohm, 2.226 V)
+    {18324, 65.0f}, //  65% (40.3 L, ~279.0 ohm, 2.291 V)
+    {18827, 70.0f}, //  70% (43.4 L, ~293.5 ohm, 2.353 V)
+    {19317, 75.0f}, //  75% (46.5 L, ~308.2 ohm, 2.415 V)
+    {19804, 80.0f}, //  80% (49.6 L, ~323.6 ohm, 2.476 V)
+    {20296, 85.0f}, //  85% (52.7 L, ~339.9 ohm, 2.537 V)
+    {20802, 90.0f}, //  90% (55.8 L, ~357.6 ohm, 2.600 V)
+    {21330, 95.0f}, //  95% (58.9 L, ~377.0 ohm, 2.666 V)
+    {21900, 100.0f}, // 100% (62.0 L, ~399.3 ohm, 2.738 V)
 };
 static constexpr int NUM_CALIBRATION_POINTS =
     sizeof(calibrationTable) / sizeof(calibrationTable[0]);
