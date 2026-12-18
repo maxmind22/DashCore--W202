@@ -60,6 +60,8 @@
 #define REGULATOR_EMERGENCY_OC_MIN_SAMPLES 3 // Minimum valid ADC samples for OC trip
 #define REGULATOR_SENSOR_ERROR_SAMPLES 12   // Minimum consecutive failed ADC loops before asserting sensor_error
 #define REGULATOR_SENSOR_ERROR_MS 300UL     // Minimum continuous ADC failure duration (ms) before asserting sensor_error & opening field relay
+#define REGULATOR_FAIL_LOCKOUT_COUNT 3      // Protection failure events within the window to latch field off until restart
+#define REGULATOR_FAIL_LOCKOUT_WINDOW_MS 15000UL // Sliding window for repeated-failure lockout (ms)
 #define REGULATOR_RAMP_UP_PER_SEC 350.0f    // Soft-start slew rate (~2.9s for 0 -> 100% PWM)
 #define REGULATOR_RAMP_DOWN_PER_SEC 500.0f  // Smooth baseline ramp-down rate <= 25A & <= 13.72V (prevents current/voltage plunge)
 #define REGULATOR_RAMP_DOWN_MAX_PER_SEC 2200.0f // Peak dynamic downward slew rate during large overcurrent (smooth arrest, no step cut)
@@ -163,7 +165,8 @@ enum ChargeDiagCause : uint8_t
   CHARGE_DIAG_TRIP_ADC = 4,  // Emergency relay tripped on ADS1115 / I2C sensor_error
   CHARGE_DIAG_SUST_OV = 5,   // Sustained >= 14.00V for 2s (overvoltage_latched, no relay trip)
   CHARGE_DIAG_UNRESP = 6,    // Field saturated (>=900 PWM) >= 1200 RPM with <=13.2V & <=0A (open field/belt/D9)
-  CHARGE_DIAG_BATT_LOW = 7   // Battery < 12.20V continuously for 10s while running
+  CHARGE_DIAG_BATT_LOW = 7,  // Battery < 12.20V continuously for 10s while running
+  CHARGE_DIAG_LOCKOUT = 8    // 3 protection failures within 15s: relay latched open until MCU restart
 };
 
 enum AdcFailCode : uint8_t
@@ -200,7 +203,8 @@ enum ChargeRegMode : uint8_t
   CHG_MODE_AC_ZERO_CHG  = 6,
   CHG_MODE_OV_GUARD     = 7,
   CHG_MODE_DFCO_REGEN   = 8,
-  CHG_MODE_REGULATING   = 9
+  CHG_MODE_REGULATING   = 9,
+  CHG_MODE_LOCKOUT      = 10
 };
 
 constexpr uint8_t CHG_FLT_RELAY_TRIP = (1U << 0);
@@ -208,6 +212,7 @@ constexpr uint8_t CHG_FLT_SENSOR_ERR = (1U << 1);
 constexpr uint8_t CHG_FLT_SUST_OV    = (1U << 2);
 constexpr uint8_t CHG_FLT_UNRESP     = (1U << 3);
 constexpr uint8_t CHG_FLT_BATT_LOW   = (1U << 4);
+constexpr uint8_t CHG_FLT_LOCKOUT    = (1U << 5);
 
 struct ChargeLiveDiag
 {

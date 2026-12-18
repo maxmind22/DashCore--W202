@@ -443,6 +443,10 @@ void warnings(unsigned long now)
                tag, shownChargeDiag.voltage_v, shownChargeDiag.current_a,
                (unsigned)shownChargeDiag.field_pwm);
       break;
+    case CHARGE_DIAG_LOCKOUT:
+      snprintf(bufDiag, sizeof(bufDiag), "%s:LOCK %4.1fV %+3.0fA",
+               tag, shownChargeDiag.voltage_v, shownChargeDiag.current_a);
+      break;
     default:
       bufDiag[0] = '\0';
       break;

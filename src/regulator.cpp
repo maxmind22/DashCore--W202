@@ -263,6 +263,20 @@ void regulatorTask(void *pvParameters) {
   uint8_t cap_dropout_count = 0;
   uint32_t cap_seq = 0;
 
+  unsigned long fail_event_ms[REGULATOR_FAIL_LOCKOUT_COUNT] = {0};
+  uint8_t fail_event_count = 0;
+  bool lockout_latched = false;
+
+  auto registerProtectionFailure = [&](unsigned long now_ms) {
+    for (int i = REGULATOR_FAIL_LOCKOUT_COUNT - 1; i > 0; --i) {
+      fail_event_ms[i] = fail_event_ms[i - 1];
+    }
+    fail_event_ms[0] = now_ms;
+    if (fail_event_count < REGULATOR_FAIL_LOCKOUT_COUNT) {
+      fail_event_count++;
+    }
+  };
+
   for (;;) {
     if (!regulatorTaskRunning) {
       portENTER_CRITICAL(&dataMux);
@@ -283,6 +297,7 @@ void regulatorTask(void *pvParameters) {
     int16_t current_raw_t = 0;
     uint8_t v_err = ADC_ERR_NONE;
     uint8_t c_err = ADC_ERR_NONE;
+    bool adc_fail_edge = false;
     bool v_ok = readADC_Timeout(0, RATE_ADS1115_860SPS, voltage_raw, 25, &v_err, fast_adc);
     bool c_ok = regulatorTaskRunning
                     ? readADC_Timeout(1, RATE_ADS1115_860SPS, current_raw_t, 25, &c_err, fast_adc)
@@ -324,6 +339,9 @@ void regulatorTask(void *pvParameters) {
         sensor_fail_start_ms = (fail_now != 0) ? fail_now : 1;
       }
       consecutive_failures++;
+      if (consecutive_failures == 1) {
+        adc_fail_edge = true;
+      }
       unsigned long rec_now = millis();
       bool time_for_recovery = (sensor_fail_start_ms != 0) &&
                                ((uint32_t)(rec_now - sensor_fail_start_ms) >= 1500UL) &&
@@ -346,6 +364,9 @@ void regulatorTask(void *pvParameters) {
 
     unsigned long prot_now = millis();
     unsigned long prot_stamp = (prot_now != 0) ? prot_now : 1;
+    if (adc_fail_edge) {
+      registerProtectionFailure(prot_stamp);
+    }
     bool sensor_error = (sensor_fail_start_ms != 0) &&
                         (((consecutive_failures >= 2) &&
                           ((uint32_t)(prot_now - sensor_fail_start_ms) >= REGULATOR_SENSOR_ERROR_MS)) ||
@@ -407,6 +428,9 @@ void regulatorTask(void *pvParameters) {
       if (trip_count < 65535U) {
         trip_count++;
       }
+      if (trip_ov || trip_oc) {
+        registerProtectionFailure(prot_stamp);
+      }
       if (trip_ov && trip_oc) {
         latched_trip_cause = CHARGE_DIAG_TRIP_OVOC;
       } else if (trip_ov) {
@@ -431,15 +455,29 @@ void regulatorTask(void *pvParameters) {
                     (unsigned)latched_trip_v_err, (unsigned)latched_trip_c_err);
     }
 
+    if (!lockout_latched && fail_event_count >= REGULATOR_FAIL_LOCKOUT_COUNT &&
+        (int32_t)(prot_now - fail_event_ms[REGULATOR_FAIL_LOCKOUT_COUNT - 1]) <=
+            (int32_t)REGULATOR_FAIL_LOCKOUT_WINDOW_MS) {
+      lockout_latched = true;
+      latched_trip_cause = CHARGE_DIAG_LOCKOUT;
+      Serial.printf("[REG] LOCKOUT: %u protection failures within %lu ms - field latched off until restart\n",
+                    (unsigned)REGULATOR_FAIL_LOCKOUT_COUNT,
+                    (unsigned long)REGULATOR_FAIL_LOCKOUT_WINDOW_MS);
+    }
+
     if (trip_condition) {
       relay_trip_time = millis();
+      relay_trip_active = true;
+    }
+    if (lockout_latched) {
       relay_trip_active = true;
     }
 
     // Latch relay open for minimum cooldown and until voltage falls below safe limit
     bool relay_latched = false;
     if (relay_trip_active) {
-      if ((int32_t)(millis() - relay_trip_time) < (int32_t)REGULATOR_RELAY_COOLDOWN_MS ||
+      if (lockout_latched ||
+          (int32_t)(millis() - relay_trip_time) < (int32_t)REGULATOR_RELAY_COOLDOWN_MS ||
           new_v >= REGULATOR_RELAY_RESET_V) {
         relay_latched = true;
       } else {
@@ -834,7 +872,14 @@ void regulatorTask(void *pvParameters) {
                                   REGULATOR_CV_I_CMD_MIN, mode_i_max);
       }
     } else if (!raw_sample_valid) {
-      // Hold active_pwm and integrators frozen on stale ADC values until a fresh sample or sensor_error arrives
+      // Cut excitation on the first failed/held ADC sample instead of holding the last PWM blind
+      // until sensor_error asserts (~300 ms later); ramp back up via soft_recovering.
+      active_pwm = 0.0f;
+      soft_recovering = true;
+      cv_i_integral = 0.0f;
+      if (isfinite(dt) && integral_i > 0.0f) {
+        integral_i = constrain(integral_i - (REGULATOR_OV_EMERG_UNWIND_PER_S * dt), 0.0f, 1023.0f);
+      }
     } else {
       bool slew_limiting_up = (clamped_pwm > active_pwm + max_step_up);
 
@@ -1047,7 +1092,9 @@ void regulatorTask(void *pvParameters) {
     }
 
     ChargeLiveDiag next_live = {};
-    if (relay_latched) {
+    if (lockout_latched) {
+      next_live.mode = CHG_MODE_LOCKOUT;
+    } else if (relay_latched) {
       next_live.mode = CHG_MODE_TRIP_RELAY;
     } else if (sensor_error) {
       next_live.mode = CHG_MODE_SENSOR_ERR;
@@ -1074,6 +1121,7 @@ void regulatorTask(void *pvParameters) {
     if (overvoltage_latched) next_live.fault_flags |= CHG_FLT_SUST_OV;
     if (unresponsiveness_fault) next_live.fault_flags |= CHG_FLT_UNRESP;
     if (battery_low_fault) next_live.fault_flags |= CHG_FLT_BATT_LOW;
+    if (lockout_latched) next_live.fault_flags |= CHG_FLT_LOCKOUT;
 
     next_live.active_cause = next_diag_cause;
     next_live.adc_v_err = last_adc_v_err;

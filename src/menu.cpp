@@ -744,6 +744,7 @@ static const char *chargeCauseShortStr(uint8_t cause)
   case CHARGE_DIAG_SUST_OV:   return "OV2";
   case CHARGE_DIAG_UNRESP:    return "OPEN";
   case CHARGE_DIAG_BATT_LOW:  return "LOW";
+  case CHARGE_DIAG_LOCKOUT:   return "LOCK";
   default:                    return "NONE";
   }
 }
@@ -1599,6 +1600,7 @@ static const char *chargeRegModeShortStr(uint8_t mode)
   case CHG_MODE_OV_GUARD:     return "OV GUARD TRIM";
   case CHG_MODE_DFCO_REGEN:   return "DFCO REGEN";
   case CHG_MODE_REGULATING:   return "REGULATING";
+  case CHG_MODE_LOCKOUT:      return "LOCKED OUT";
   default:                    return "UNKNOWN";
   }
 }
@@ -1678,6 +1680,15 @@ static void fillChargeFaultDetails(uint8_t cause, bool isActive,
     snprintf(reason2, r2Sz, "CHK BELT / BRUSHES / FIELD / D+");
     break;
 
+  case CHARGE_DIAG_LOCKOUT:
+    snprintf(banner, bSz, isActive ? "LOCKOUT: 3 FAULTS IN 15s" : "LAST: PROTECTION LOCKOUT");
+    if (isActive)
+      snprintf(reason1, r1Sz, "RELAY OPEN UNTIL MCU RESTART");
+    else
+      snprintf(reason1, r1Sz, "CAPTURED %4.1fV %+4.0fA P%u @%u", v, c, (unsigned)pwm, (unsigned)rpmVal);
+    snprintf(reason2, r2Sz, "CHK FIELD MOSFET / ADC / WIRING");
+    break;
+
   case CHARGE_DIAG_BATT_LOW:
   default:
     snprintf(banner, bSz, isActive ? "BATTERY LOW (<12.2V RUNNING)" : "LAST: BATTERY LOW (<12.2V)");
@@ -1715,7 +1726,9 @@ static void getChargeDiagExplanation(const ChargeLiveDiag &live,
     uint8_t cause = live.active_cause;
     if (cause == CHARGE_DIAG_NONE)
     {
-      if ((live.fault_flags & CHG_FLT_SENSOR_ERR) != 0)
+      if ((live.fault_flags & CHG_FLT_LOCKOUT) != 0)
+        cause = CHARGE_DIAG_LOCKOUT;
+      else if ((live.fault_flags & CHG_FLT_SENSOR_ERR) != 0)
         cause = CHARGE_DIAG_TRIP_ADC;
       else if (live.relay_open)
         cause = (chgSnap.cause != CHARGE_DIAG_NONE && chgSnap.cause <= CHARGE_DIAG_TRIP_ADC)
