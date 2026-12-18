@@ -124,7 +124,7 @@ inline bool isBaroValid(float b = baro_psi) {
 
 // --- Fast Inner Current PI Gains (tuned for ~17ms loop / ~20 PWM counts per Amp plant response) ---
 #define PID_KP_CURRENT   22.0f   // Smooth baseline PWM counts per Amp error (<= 25A)
-#define PID_KI_CURRENT   14.0f   // Smooth baseline PWM counts per Amp·second error (<= 25A)
+#define PID_KI_CURRENT   22.0f   // Baseline PWM counts per Amp·second error (<= 25A); PI zero ~1 rad/s, ~1.7s settle to I_LIMIT
 
 // --- Threshold Constants ---
 #define OVERSPEED_KMH 58
@@ -282,28 +282,28 @@ struct ChargeLiveDiag
 #define CL_LEARN_POST_START_MS       10000UL  // Post-start enrichment grace window before learning baseline
 #define CL_LEARN_MIN_RPM             1400     // Lower RPM bound of steady closed-loop learning window
 #define CL_LEARN_MAX_RPM             3800     // Upper RPM bound of steady closed-loop learning window
-#define CL_LEARN_MIN_LOAD_RATIO      0.40f    // 40% load: includes flat-road light cruise in closed-loop window
-#define CL_LEARN_MAX_LOAD_RATIO      0.70f    // 70% load: safely below open-loop enrichment & alternator cutoff
+#define CL_LEARN_MIN_LOAD_RATIO      0.45f    // 45% load: covers flat-road cruise while avoiding steep low-MAP residual error
+#define CL_LEARN_MAX_LOAD_RATIO      0.76f    // 76% load: safely below 3.0 PSI alternator cutoff & open-loop enrichment
 #define CL_LEARN_MAX_MAP_RATE_PSI_S  2.0f     // Steady manifold pressure ceiling (PSI/s) for learning
 #define CL_LEARN_STEADY_HOLD_MS      300UL    // Continuous steady-window dwell required before updating baseline
 #define CL_LEARN_OUTLIER_CLAMP       0.10f    // Clamp per-sample baseline innovation to +/-10%
 #define CL_LEARN_MIN_SAMPLES         30       // ~1.5s of steady warm closed-loop samples to mark baseline learned
 #define CL_SESSION_FAST_SAMPLES      40       // ~2.0s session warm-up EMA to absorb ambient IAT/weather shifts first
-#define ECO_TRANSIENT_MAP_RATE_PSI_S 8.0f     // Transient tip-in/tip-out guard (PSI/s), immune to 4-cyl pulsations
-#define ECO_MIN_TEMP_C               60       // Minimum coolant temp (°C) for ECO enrichment warning evaluation
+#define ECO_TRANSIENT_MAP_RATE_PSI_S 4.5f     // Transient tip-in/tip-out guard (PSI/s), immune to filtered 4-cyl pulsations
+#define ECO_MIN_TEMP_C               70       // Minimum coolant temp (°C, matches CL_LEARN_MIN_TEMP_C post warm-up enrichment)
 #define ECO_MIN_RPM                  1200     // Avoid clutch-launch / anti-stall enrichment below 1200 RPM
-#define ECO_POST_START_GRACE_MS      5000UL   // Skip brief warm after-start enrichment
-#define ECO_ENRICH_MIN_LOAD_RATIO    0.72f    // Minimum load (72%, catches early open-loop enrichment above 70% CL cap)
-#define ECO_ENRICH_CLEAR_LOAD_RATIO  0.68f    // Load hysteresis exit for enrichment ratio evaluation
-#define ECO_ENRICH_RATIO_WARN        1.11f    // >= +11% normalized inj opening over closed-loop baseline (lambda <= 0.90)
-#define ECO_ENRICH_RATIO_CLEAR       1.05f    // <= +5% normalized inj opening over closed-loop baseline (lambda >= 0.95)
-#define ECO_WOT_ASSIST_LOAD_RATIO    0.90f    // High-load WOT assist threshold (90% load)
-#define ECO_WOT_ASSIST_RATIO_WARN    1.07f    // >= +7% normalized inj opening at >= 90% load confirms open-loop WOT
-#define LOAD_RATIO_ECO_WARNING       0.90f    // 90% engine load: fallback-only WOT threshold when ratio unavailable/unlearned
-#define LOAD_RATIO_ECO_CLEAR         0.86f    // 86% engine load: fallback hysteresis exit
-#define ECO_SHOW_DELAY_MS            200      // Enrichment zone must persist this long before red ECO text flashes (ms)
+#define ECO_POST_START_GRACE_MS      10000UL  // Skip post-start enrichment grace window (matches CL_LEARN_POST_START_MS)
+#define ECO_ENRICH_MIN_LOAD_RATIO    0.82f    // Minimum load (82%, strictly above 3.0 PSI alternator cutoff)
+#define ECO_ENRICH_CLEAR_LOAD_RATIO  0.78f    // Load hysteresis exit for enrichment ratio evaluation
+#define ECO_ENRICH_RATIO_WARN        1.16f    // >= +16% normalized inj opening over closed-loop baseline (lambda <= 0.86)
+#define ECO_ENRICH_RATIO_CLEAR       1.10f    // <= +10% normalized inj opening over closed-loop baseline (lambda >= 0.91)
+#define ECO_WOT_ASSIST_LOAD_RATIO    0.92f    // High-load WOT assist threshold (92% load)
+#define ECO_WOT_ASSIST_RATIO_WARN    1.12f    // >= +12% normalized inj opening at >= 92% load confirms open-loop WOT
+#define LOAD_RATIO_ECO_WARNING       0.94f    // 94% engine load: fallback-only WOT threshold when ratio unavailable/unlearned
+#define LOAD_RATIO_ECO_CLEAR         0.90f    // 90% engine load: fallback hysteresis exit
+#define ECO_SHOW_DELAY_MS            500      // Continuous enrichment dwell before red ECO text flashes (ms)
 #define ECO_FLASH_INTERVAL_MS        200      // Flashing red ECO text ON/OFF cadence while active (ms)
-#define ECO_BEEP_DELAY_MS            900      // Enrichment zone must persist this long before buzzer pulses (0.7s visual lead)
+#define ECO_BEEP_DELAY_MS            900      // Continuous enrichment dwell before buzzer pulses (0.4s visual lead, flash #2 ON)
 #define ECO_BEEP_ON_MS               120      // Pulsing beep ON duration while ECO buzzer is active (ms)
 #define ECO_BEEP_OFF_MS              480      // Pulsing beep OFF duration while ECO buzzer is active (ms)
 

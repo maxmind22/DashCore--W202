@@ -748,9 +748,10 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
             next_live_net_pulse = 0.25f * avg_net_pulse_us + 0.75f * next_live_net_pulse;
             update_live_net = true;
 
-            if (cur_th_state == 1)
+            if (cur_th_state == 1 || current_rpm < ECO_MIN_RPM)
             {
-              // Closed throttle / idle: reset live ratio to baseline so idle never pre-biases launches
+              // Closed throttle / idle or sub-threshold launch RPM: reset live ratio to baseline
+              // so idle and anti-stall launch enrichment never pre-bias higher-RPM evaluation
               next_live_us_per_psi = next_cl_us_per_psi;
               update_live_ratio = true;
               cl_learn_steady_since_ms = 0;
@@ -780,12 +781,12 @@ static void processCanFrame(const twai_message_t &msg, unsigned long rxNow)
                     {
                       filtered_target = next_live_us_per_psi;
                     }
-                    next_live_us_per_psi = 0.45f * filtered_target + 0.55f * next_live_us_per_psi;
+                    next_live_us_per_psi = 0.25f * filtered_target + 0.75f * next_live_us_per_psi;
                     update_live_ratio = true;
                   }
 
                   // Self-learn Closed-Loop (lambda = 1.0) baseline ratio & per-RPM VE trims
-                  // during steady warm part-throttle cruise (40-70% load, well below open-loop).
+                  // during steady warm part-throttle cruise (45-76% load, well below open-loop).
                   float load_ratio = sample_map_psi / cur_baro;
                   bool in_cl_learn_window =
                       (currentState == STATE_RUNNING) &&

@@ -621,9 +621,12 @@ void loop()
   // Flashing red "ECO" warning when the warm ECU leaves Closed-Loop (lambda = 1.0):
   // Monitors the residual- & VE-normalized Injector-Opening-to-MAP ratio against the self-learned
   // closed-loop baseline (`cl_inj_us_per_psi`), falling back to WOT vacuum only while unlearned or if 0x04 is missing.
-  // Zone entry is time-qualified: flashing text after ECO_SHOW_DELAY_MS, buzzer after ECO_BEEP_DELAY_MS.
+  // Both stages require continuous active enrichment before latching: visual flash after ECO_SHOW_DELAY_MS,
+  // then audible buzzer after an additional (ECO_BEEP_DELAY_MS - ECO_SHOW_DELAY_MS) visual lead.
   static bool eco_warning_latched = false;
-  static unsigned long eco_zone_since_ms = 0;
+  static bool eco_beep_latched = false;
+  static unsigned long eco_trigger_since_ms = 0;
+  static unsigned long eco_beep_since_ms = 0;
   static unsigned long eco_flash_timer_ms = 0;
   static bool eco_flash_state = false;
 
@@ -668,23 +671,54 @@ void loop()
       cleared = (local_vac >= eff_eco_clear);
     }
 
-    if (!eco_warning_latched && triggered)
+    constexpr unsigned long ECO_BEEP_LEAD_MS =
+        (ECO_BEEP_DELAY_MS > ECO_SHOW_DELAY_MS) ? (ECO_BEEP_DELAY_MS - ECO_SHOW_DELAY_MS) : 0;
+
+    if (triggered)
     {
-      eco_warning_latched = true;
-      eco_zone_since_ms = now;
+      if (eco_trigger_since_ms == 0)
+      {
+        eco_trigger_since_ms = (now != 0) ? now : 1;
+      }
+      if (!eco_warning_latched &&
+          ((int32_t)(now - eco_trigger_since_ms) >= (int32_t)ECO_SHOW_DELAY_MS))
+      {
+        eco_warning_latched = true;
+      }
+      if (eco_warning_latched && !eco_beep_latched)
+      {
+        if (eco_beep_since_ms == 0)
+        {
+          eco_beep_since_ms = (now != 0) ? now : 1;
+        }
+        if ((int32_t)(now - eco_beep_since_ms) >= (int32_t)ECO_BEEP_LEAD_MS)
+        {
+          eco_beep_latched = true;
+        }
+      }
     }
-    else if (eco_warning_latched && cleared)
+    else
     {
-      eco_warning_latched = false;
+      // Require continuous active enrichment before escalating to visual flash or audible beep;
+      // hysteresis (`cleared`) only holds warnings that have already confirmed & latched.
+      eco_trigger_since_ms = 0;
+      eco_beep_since_ms = 0;
+      if (cleared)
+      {
+        eco_warning_latched = false;
+        eco_beep_latched = false;
+      }
     }
   }
   else
   {
+    eco_trigger_since_ms = 0;
+    eco_beep_since_ms = 0;
     eco_warning_latched = false;
+    eco_beep_latched = false;
   }
 
-  unsigned long eco_zone_ms = eco_warning_latched ? (now - eco_zone_since_ms) : 0;
-  bool next_eco_active = eco_warning_latched && (eco_zone_ms >= ECO_SHOW_DELAY_MS);
+  bool next_eco_active = eco_warning_latched;
   if (next_eco_active)
   {
     if (!eco_warning_active)
@@ -703,7 +737,7 @@ void loop()
     eco_flash_state = false;
   }
   eco_warning_active = next_eco_active;
-  eco_beep_active = eco_warning_latched && (eco_zone_ms >= ECO_BEEP_DELAY_MS);
+  eco_beep_active = eco_beep_latched;
 
   bool eco_should_draw = eco_warning_active && eco_flash_state;
   if (drawNormalHud && eco_should_draw != eco_warning_drawn)

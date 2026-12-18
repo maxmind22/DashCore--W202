@@ -847,7 +847,12 @@ void regulatorTask(void *pvParameters) {
       }
 
       // Inner Current Loop Anti-Windup & Active OV Unwind:
-      bool inner_sat_up = (clamped_pwm >= 1023.0f || slew_limiting_up || ov_trim_active) && (err_i > 0.0f);
+      // Freeze integration on slew limiting only when the integrator itself is already at/ahead of the
+      // applied field PWM (true soft-start windup). Freezing on every slew-limited sample rectifies
+      // sensor/P-term noise (positive-error samples frozen, negative-error samples integrated),
+      // biasing integral_i low so charging current settled ~1-2A below the 20A target.
+      bool slew_windup = slew_limiting_up && (integral_i >= active_pwm);
+      bool inner_sat_up = (clamped_pwm >= 1023.0f || slew_windup || ov_trim_active) && (err_i > 0.0f);
       bool inner_sat_down = (integral_i <= 0.0f) && (err_i < 0.0f);
       if (isfinite(err_i) && isfinite(dt) && !inner_sat_up && !inner_sat_down) {
         integral_i += (eff_Ki_i * err_i * dt);
@@ -862,7 +867,7 @@ void regulatorTask(void *pvParameters) {
 
       // Outer Slow Voltage Loop Anti-Windup & Tracking Back-Calculation:
       bool outer_sat_up = (i_cmd_raw >= mode_i_max || clamped_pwm >= 1023.0f ||
-                           slew_limiting_up || ov_trim_active || ac_zero_charge_active) &&
+                           slew_windup || ov_trim_active || ac_zero_charge_active) &&
                           (err_v > 0.0f);
       bool outer_sat_down = (i_cmd_raw <= REGULATOR_CV_I_CMD_MIN ||
                              (integral_i <= 0.0f && active_pwm <= 0.0f)) &&

@@ -69,6 +69,9 @@ void warnings(unsigned long now)
   static bool ecoStopDrawn = false;
   static bool valetBadgeDrawn = false;
   static bool sleep6hBadgeDrawn = false;
+  static unsigned long eco_beep_timer = 0;
+  static bool eco_beep_state = false;
+  static bool eco_beep_running = false;
 
   if (warningsCacheResetPending)
   {
@@ -92,6 +95,9 @@ void warnings(unsigned long now)
     ecoStopDrawn = false;
     valetBadgeDrawn = false;
     sleep6hBadgeDrawn = false;
+    eco_beep_running = false;
+    eco_beep_state = false;
+    eco_beep_timer = now;
     fuel_run = true;
     cool_run = true;
     oil_on = true;
@@ -841,15 +847,22 @@ void warnings(unsigned long now)
   }
 
   // -------- ECO Open-Loop Enrichment Pulsing Warning Beep --------//
-  static unsigned long eco_beep_timer = 0;
-  static bool eco_beep_state = false;
   if (eco_beep_active && priority == 0)
   {
-    unsigned long interval = eco_beep_state ? ECO_BEEP_ON_MS : ECO_BEEP_OFF_MS;
-    if (now - eco_beep_timer >= interval)
+    if (!eco_beep_running)
     {
-      eco_beep_state = !eco_beep_state;
+      eco_beep_running = true;
+      eco_beep_state = true; // Start first audible pulse with full ECO_BEEP_ON_MS duration
       eco_beep_timer = now;
+    }
+    else
+    {
+      unsigned long interval = eco_beep_state ? ECO_BEEP_ON_MS : ECO_BEEP_OFF_MS;
+      if (now - eco_beep_timer >= interval)
+      {
+        eco_beep_state = !eco_beep_state;
+        eco_beep_timer = now;
+      }
     }
     if (eco_beep_state)
     {
@@ -858,7 +871,8 @@ void warnings(unsigned long now)
   }
   else
   {
-    eco_beep_state = true; // Ready to sound immediately once the ECO buzzer delay elapses
+    eco_beep_running = false;
+    eco_beep_state = false;
     eco_beep_timer = now;
   }
 
