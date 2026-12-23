@@ -9,7 +9,20 @@
 #include <mbedtls/aes.h>
 #include <ctype.h>
 
+#if __has_include("secrets.h")
 #include "secrets.h"
+#else
+#define BLE_DEVICE_NAME "MB-BT-Audio"
+#define BLE_PAIRING_PIN 123456
+#define IMMO_BYPASS 0
+static const char *const BLE_AUTHORIZED_MACS[] = {
+    "00:00:00:00:00:00"};
+static const size_t NUM_AUTHORIZED_MACS = sizeof(BLE_AUTHORIZED_MACS) / sizeof(BLE_AUTHORIZED_MACS[0]);
+static const uint8_t BLE_AUTHORIZED_IRKS[][16] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+static const size_t NUM_AUTHORIZED_IRKS = sizeof(BLE_AUTHORIZED_IRKS) / sizeof(BLE_AUTHORIZED_IRKS[0]);
+#endif
 
 #if defined(CONFIG_NIMBLE_CPP_IDF)
 #include "host/ble_hs.h"

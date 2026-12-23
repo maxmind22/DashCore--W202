@@ -1,6 +1,10 @@
 #include "pushstart.h"
 #include "globals.h"
+#if __has_include("secrets.h")
 #include "secrets.h"
+#else
+#define IMMO_BYPASS 0
+#endif
 #include "menu.h"
 #include "security.h"
 #include "fuel.h" // For resetFuelTripData

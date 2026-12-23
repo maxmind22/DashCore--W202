@@ -456,8 +456,10 @@ void regulatorTask(void *pvParameters) {
     }
 
     if (!lockout_latched && fail_event_count >= REGULATOR_FAIL_LOCKOUT_COUNT &&
-        (int32_t)(prot_now - fail_event_ms[REGULATOR_FAIL_LOCKOUT_COUNT - 1]) <=
-            (int32_t)REGULATOR_FAIL_LOCKOUT_WINDOW_MS) {
+        fail_event_ms[REGULATOR_FAIL_LOCKOUT_COUNT - 1] != 0 &&
+        (uint32_t)(prot_now -
+                    fail_event_ms[REGULATOR_FAIL_LOCKOUT_COUNT - 1]) <=
+            (uint32_t)REGULATOR_FAIL_LOCKOUT_WINDOW_MS) {
       lockout_latched = true;
       latched_trip_cause = CHARGE_DIAG_LOCKOUT;
       Serial.printf("[REG] LOCKOUT: %u protection failures within %lu ms - field latched off until restart\n",
